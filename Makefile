@@ -64,6 +64,11 @@ tests/pass1_ref: tests/pass1_ref.c src/isofill.c src/isofill.h
 tests/pass2_solved: tests/pass2_solved.c $(LIB) src/isofill.h
 	$(CC) $(CFLAGS) $(FPFLAGS) $(OPENMP) -Isrc -o $@ tests/pass2_solved.c -L. -lisofill $(LDFLAGS) $(OPENMP) -lm
 
+# The thin plate against what its equation must give: a plane kept a plane,
+# and random ground against conjugate gradients in double precision.
+tests/thin_plate: tests/thin_plate.c $(LIB) src/isofill.h
+	$(CC) $(CFLAGS) $(FPFLAGS) $(OPENMP) -Isrc -o $@ tests/thin_plate.c -L. -lisofill $(LDFLAGS) $(OPENMP) -lm
+
 # The second pass out of core against the same raster solved whole, to the
 # bit: the binary run twice, the second time with no memory to speak of.
 tests/pass2_ooc: tests/pass2_ooc.c
@@ -83,7 +88,7 @@ install: isofill $(LIB)
 # the exit status isofill gives after printing usage, which is 2, and the
 # first line of that usage text exactly. A loader error can manage one of
 # those; not both. Then the library, through the test program.
-check: isofill tests/run_lib tests/pass1_ref tests/pass2_solved tests/pass2_ooc
+check: isofill tests/run_lib tests/pass1_ref tests/pass2_solved tests/pass2_ooc tests/thin_plate
 	@out=$$(./isofill 2>&1); st=$$?; \
 	if [ $$st -ne 2 ]; then echo "expected exit 2 after usage, got $$st"; exit 1; fi; \
 	printf '%s\n' "$$out" | head -1 | grep -qx 'usage: isofill \[options\] <constraints.tif> <out.tif>' \
@@ -96,8 +101,9 @@ check: isofill tests/run_lib tests/pass1_ref tests/pass2_solved tests/pass2_ooc
 	@./tests/pass1_ref
 	@LD_LIBRARY_PATH=. PATH=".:$$PATH" ./tests/pass2_solved
 	@./tests/pass2_ooc
+	@LD_LIBRARY_PATH=. ./tests/thin_plate
 
 clean:
-	rm -f isofill $(LIB) tests/run_lib tests/pass1_ref tests/pass2_solved tests/pass2_ooc
+	rm -f isofill $(LIB) tests/run_lib tests/pass1_ref tests/pass2_solved tests/pass2_ooc tests/thin_plate
 
 .PHONY: all install check clean

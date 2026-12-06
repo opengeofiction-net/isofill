@@ -34,6 +34,11 @@ typedef struct {
                         * editor's working set inside its zone - has ground
                         * beyond its edge, and says where it has none by
                         * leaving those edge cells out of the mask */
+    int thin_plate;    /* 1: --thin-plate, after the second pass the surface
+                        * that bends least through the constraints and the
+                        * held cells, the first pass's answers solved again */
+    double tension;    /* its tension: 0 the pure thin plate, larger towards
+                        * the second pass's membrane. Default 0.1 */
 } isofill_params;
 
 /* A version string, so a caller can refuse a library that is not the one it

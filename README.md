@@ -110,6 +110,7 @@ one it was built against, and `isofill --version` prints the same string.
 | `--water FILE` | a raster the size of the constraints: where it is not zero the cell is water, held at zero by `--pass2 diffuse` |
 | `--wall FILE` | a raster the size of the constraints: where it is not zero the cell is a wall - a cliff. The first pass does not see past it and the second does not diffuse across it; see *Walls* below |
 | `--held FILE` | a Float32 raster the size of the constraints: where it has a value - not its nodata, not NaN - the cell is held at that value by the second pass. The first pass does not see it; see *Held cells* below |
+| `--thin-plate T` | after the second pass, the surface that bends least through the constraints and held cells, with tension `T`: the first pass's answers solved again. In core only; see *The thin plate* below |
 | `--no-edge-void` | the raster's edge is not the end of the drawn ground: unreached ground there is solved, the edge mirrored, not held at zero. For a raster that is a piece of a larger area; see *The edge* below |
 | `--max-mem MB` | above this, the first pass works band by band and the second keeps what will not fit in files beside the output - the same answer either way. Default 4096; see below |
 | `--threads N` | default: all but two |
@@ -251,6 +252,53 @@ one more, and both are counted towards `--max-mem`; out of core it goes into the
 at a time, and the reach marks, a byte a cell, are kept where the second pass
 keeps its arrays. `tests/pass2_ooc` holds a river in its fixture, so the two agree to
 the bit with it too.
+
+### The thin plate
+
+`--thin-plate T`, `thin_plate` and `tension` in `isofill_params`, is a third
+pass. It runs after the second pass, and keeps only the constraints and the
+held cells, with outside `--mask`, `--water` and the void still held at zero.
+Every other cell is solved again, including the ones the first pass answered.
+The surface it solves for is the one that bends least: it minimises the
+squared Laplacian (the curvature) plus `T` times the squared gradient, summed
+over the ground.
+
+The first two passes hold each answered cell at its own steepest pair, and
+Laplace creases at every cell it holds. A contour cell is also held at its
+level at the cell's centre, where the line can run half a cell off it. On 25 m
+contours a cell or two apart, that is metres of error at every cell of the
+line, in the pattern of its raster steps. The slope map shows it as a
+staircase down every steep face, and the hillshade as streaks (danu #408). The
+thin plate counts curvature at the held cells too, which takes the crease out
+of them.
+
+Measured on a box of gobras at 1": the published surface was off the drawn
+lines' true positions by a median of 1.83 m and 6.29 m at the 95th percentile.
+The thin plate through the same cells leaves the error at the lines as it is,
+since those cells are what it holds, but removes the creases and the flat
+patches. The error itself goes when the caller holds each line cell at the
+line's level carried to the cell's centre along the slope (0.40 m and 3.16 m):
+pass the plain levels as constraints, for the first pass, and the corrected
+values as `--held` at the same cells, which the thin plate holds instead.
+
+The tension keeps the plate from overshooting. With none, a plate swings past
+its supports: a summit rises above its last contour and a basin dips below it.
+The gradient term pulls it back towards the second pass's membrane. 0.1 is
+where the spike started; `T` is in the units of the grid, per cell squared.
+
+It is a fourth-order problem, and relaxation is hopeless on one. It is solved
+by conjugate gradients, preconditioned by the second pass's own multigrid run
+twice, because the plate's operator is nearly the Laplacian squared. The
+cycles' line search makes the preconditioner vary from step to step, so the
+conjugate gradients are the flexible kind. It starts from the second pass's
+surface, and stops when a step moves no cell by 3 mm. Walls, the mirrored edge
+and the zero beyond the raster's edge are the second pass's. On the gobras
+box, 576x432 cells, 34 steps, within 1.3 mm of a direct sparse solve.
+`tests/thin_plate` holds a plane and random ground against conjugate gradients
+in double precision.
+
+It is in core only: above `--max-mem` the binary refuses it, rather than
+paging six more floats a cell.
 
 ### The edge
 
