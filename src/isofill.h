@@ -256,4 +256,29 @@ int isofill_diffuse_wall(float *surface, const unsigned char *mask,
                          const unsigned char *water, const unsigned char *wall,
                          int cols, int rows);
 
+/*
+ * The second pass and then the thin plate over a box (0.17.0), as
+ * isofill_run_layers runs them after its first pass: for a caller that runs
+ * the passes apart, solving a box cut out of a larger surface.
+ *   surface      what the first pass left, the held cells written in
+ *                (isofill_hold) and the rim from the last whole answer, as
+ *                for isofill_diffuse; solved in place
+ *   constraints  the box's constraints, has_nodata and nodata as for
+ *                isofill_run: what the plate holds, and what the lines are
+ *                matched to
+ *   layers       mask, water, wall, held and lines, any NULL, as for
+ *                isofill_run_layers
+ *   keep         cols*rows bytes or NULL: where not zero the plate holds the
+ *                cell at the value surface carries - the caller's rim. The
+ *                plate is fourth order: hold two cells deep, or the first
+ *                ring free bends to whatever is beyond the box
+ *   params       thin_plate and its settings, and edge_void for both passes
+ *                (1 is isofill_diffuse_wall's); radius and the rest unused
+ * Without thin_plate it is isofill_diffuse_wall with edge_void as given.
+ * Returns 0, -1 for bad arguments, -2 for out of memory.
+ */
+int isofill_diffuse_plate(float *surface, const float *constraints, int has_nodata, double nodata,
+                          const isofill_layers *layers, const unsigned char *keep,
+                          int cols, int rows, const isofill_params *params);
+
 #endif

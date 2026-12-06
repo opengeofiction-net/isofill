@@ -17,6 +17,8 @@
  *   - the lines: an oblique plane burned as contours is a staircase; with its
  *     lines the plate comes much nearer the plane, and is the same on one
  *     thread as on all.
+ *   - a box (isofill_diffuse_plate): cut out of the first pass, its rim held
+ *     two deep at the whole plate's answer, it solves back to that answer.
  */
 #include <math.h>
 #include <stdio.h>
@@ -299,6 +301,45 @@ int main(void)
         else printf(", the same on one thread");
 #endif
         printf("\n");
+    }
+
+    /* a box out of the whole: the first pass's window, the rim two deep from
+     * the whole plate, solved again */
+    {
+        enum { C = 110, R = 90, X0 = 20, Y0 = 15, BC = 60, BR = 50 };
+        static float c[C * R], whole[C * R], p1[C * R], box[BC * BR], bc[BC * BR];
+        static unsigned char keep[BC * BR];
+        isofill_params p;
+        isofill_layers L;
+        size_t k;
+        unsigned s = 4242;
+        int x, y;
+        double worst = 0;
+        for (k = 0; k < (size_t) C * R; k++) {
+            s = s * 1103515245u + 12345u;
+            c[k] = ((s >> 16) % 19) == 0 ? (float) ((s >> 8) % 900) : NO_ELEV;
+        }
+        isofill_params_default(&p);
+        p.radius = 200; p.thin_plate = 1; p.tension = T;
+        p.plate_band = 0; p.plate_kink = 0; p.plate_steps = 100000;
+        memset(&L, 0, sizeof L);
+        if (isofill_run_layers(c, 0, 0, &L, C, R, &p, whole, p1) < 0) { fail("the box's whole would not fill", 0); return 1; }
+        for (y = 0; y < BR; y++)
+            for (x = 0; x < BC; x++) {
+                size_t b = (size_t) y * BC + x, w = (size_t) (y + Y0) * C + x + X0;
+                int rim = x < 2 || y < 2 || x >= BC - 2 || y >= BR - 2;
+                box[b] = rim ? whole[w] : p1[w];
+                bc[b] = c[w];
+                keep[b] = (unsigned char) rim;
+            }
+        if (isofill_diffuse_plate(box, bc, 0, 0, &L, keep, BC, BR, &p) != 0) { fail("the box would not solve", 0); return 1; }
+        for (y = 0; y < BR; y++)
+            for (x = 0; x < BC; x++) {
+                double e = fabs(box[(size_t) y * BC + x] - whole[(size_t) (y + Y0) * C + x + X0]);
+                if (!(e <= worst)) worst = e;
+            }
+        if (!(worst <= 0.02)) fail("a box held at its rim is not the whole plate", worst);
+        printf("thin plate: a box held two deep at its rim within %.4f m of the whole\n", worst);
     }
     return failed;
 }

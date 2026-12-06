@@ -2825,6 +2825,53 @@ int isofill_diffuse_wall(float *surface, const unsigned char *mask,
                    cols, rows, 1, NULL, NULL, NULL);
 }
 
+int isofill_diffuse_plate(float *surface, const float *constraints, int has_nodata, double nodata,
+                          const isofill_layers *layers, const unsigned char *keep,
+                          int cols, int rows, const isofill_params *p)
+{
+    size_t n;
+    long long j, nn;
+    unsigned char *mbuf = NULL, *wbuf = NULL, *lbuf = NULL, *pin = NULL;
+    const unsigned char *mask = layers ? layers->mask : NULL;
+    const unsigned char *water = layers ? layers->water : NULL;
+    const unsigned char *wall = layers ? layers->wall : NULL;
+    const float *held = layers ? layers->held : NULL;
+    LineOff lo;
+    int rc;
+    memset(&lo, 0, sizeof lo);
+    if (!surface || !constraints || !p || cols <= 0 || rows <= 0)
+        return -1;
+    n = (size_t) cols * rows;
+    nn = (long long) n;
+    /* copies, as isofill_diffuse_wall makes: diffuse frees what it is given */
+    if (mask && !(mbuf = malloc(n))) goto oom;
+    if (mbuf) memcpy(mbuf, mask, n);
+    if (water && !(wbuf = malloc(n))) goto oom;
+    if (wbuf) memcpy(wbuf, water, n);
+    if (wall && !(lbuf = malloc(n))) goto oom;
+    if (lbuf) memcpy(lbuf, wall, n);
+    if (p->thin_plate) {
+        if (!(pin = malloc(n))) goto oom;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+        for (j = 0; j < nn; j++)
+            pin[j] = (unsigned char) ((has_nodata ? constraints[j] != (float) nodata
+                                                  : constraints[j] != (float) NO_ELEV)
+                                      || (held && is_held(held[j])) || (keep && keep[j]));
+        if (line_offsets(layers ? layers->lines : NULL, constraints, has_nodata, nodata,
+                         cols, rows, &lo) != 0)
+            goto oom;
+    }
+    rc = diffuse(surface, water ? &wbuf : NULL, mask ? &mbuf : NULL, wall ? &lbuf : NULL,
+                 cols, rows, p->edge_void, pin, lo.n ? &lo : NULL, p->thin_plate ? p : NULL);
+    free(pin); lineoff_free(&lo);
+    return rc != 0 ? -2 : 0;
+oom:
+    free(mbuf); free(wbuf); free(lbuf); free(pin); lineoff_free(&lo);
+    return -2;
+}
+
 /* ------------------------------------------------------------------ the binary */
 /* Everything from here is the command line: raster I/O, the out-of-core paths,
  * main. Compiled out of the library with -DISOFILL_NO_MAIN. */
