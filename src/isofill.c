@@ -53,6 +53,7 @@
  */
 
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1444,7 +1445,11 @@ static void wall_values(float *z, unsigned char *fx, int cols, int rows)
  */
 typedef struct {
     size_t key;             /* the cell, or SIZE_MAX for an empty slot */
-    float ox, oy, d2;       /* the offset, columns then rows, and its square */
+    union {
+        struct { float ox, oy; };   /* the offset, columns then rows */
+        uint64_t best;      /* while the lines are walked: see line_offsets */
+    };
+    float d2;               /* the offset's square */
 } LineCell;
 
 typedef struct LineOff_ {
@@ -1600,75 +1605,155 @@ static int line_fill(LineOff *lo, const float *cons, int has_nd, double nd, int 
     return rc;
 }
 
+/* from the centre of cell (cx, cy) to its nearest point on segment a */
+static void line_point(const double *a, long cx, long cy, float *ox, float *oy)
+{
+    double x0 = a[0], y0 = a[1], dx = a[2] - a[0], dy = a[3] - a[1];
+    double l2 = dx * dx + dy * dy, px = cx + 0.5, py = cy + 0.5, u;
+    u = l2 > 0 ? ((px - x0) * dx + (py - y0) * dy) / l2 : 0;
+    if (u < 0) u = 0;
+    if (u > 1) u = 1;
+    *ox = (float) (px - (x0 + u * dx));
+    *oy = (float) (py - (y0 + u * dy));
+}
+
+/* nothing to walk: a segment not a number, or wholly off the raster to one
+ * side (lines in another projection, say) */
+static int line_off_raster(const double *a, int cols, int rows)
+{
+    return !isfinite(a[0]) || !isfinite(a[1]) || !isfinite(a[2]) || !isfinite(a[3])
+        || (a[0] < 0 && a[2] < 0) || (a[1] < 0 && a[3] < 0)
+        || (a[0] >= cols && a[2] >= cols) || (a[1] >= rows && a[3] >= rows);
+}
+
 static int line_offsets(const isofill_lines *L, const float *cons, int has_nd, double nd,
                         int cols, int rows, LineOff *lo)
 {
-    size_t est = 16, at = 0;
-    int i;
+    size_t est = 16, *start;
+    long long s, kept = 0;
+    int i, full = 0;
     memset(lo, 0, sizeof *lo);
     if (!L || L->count <= 0 || !L->points || !L->xy || !L->level) return 0;
+    /* where each line's points start */
+    start = malloc(((size_t) L->count + 1) * sizeof *start);
+    if (!start) return -2;
+    start[0] = 0;
     for (i = 0; i < L->count; i++) {
         int j;
-        for (j = 0; j + 1 < L->points[i]; j++) {
-            const double *a = L->xy + 2 * (at + j);
-            double d = fabs(a[2] - a[0]) + fabs(a[3] - a[1]);
-            /* cells a segment can cross on the raster: no more than it has */
-            if (isfinite(d)) est += (size_t) (d < cols + rows ? d : cols + rows) + 2;
-        }
-        at += (size_t) (L->points[i] > 0 ? L->points[i] : 0);
+        float lev = L->level[i];
+        if (lev != 0.0f && !(has_nd && lev == (float) nd))
+            for (j = 0; j + 1 < L->points[i]; j++) {
+                const double *a = L->xy + 2 * (start[i] + j);
+                double d;
+                if (line_off_raster(a, cols, rows)) continue;
+                /* the cells the walk steps through, no more than the raster
+                 * has across it */
+                d = fabs(floor(a[2]) - floor(a[0])) + fabs(floor(a[3]) - floor(a[1])) + 1;
+                est += (size_t) (d < cols + rows ? d : cols + rows);
+            }
+        start[i + 1] = start[i] + (size_t) (L->points[i] > 0 ? L->points[i] : 0);
     }
-    /* est is every cell the walk visits, more than it keeps: half full at worst */
+    /* est is every cell the walk visits, more than it keeps: two thirds full at worst */
     for (lo->cap = 1024; lo->cap < est + est / 2; lo->cap *= 2) ;
     lo->e = malloc(lo->cap * sizeof *lo->e);
-    if (!lo->e) { lineoff_free(lo); return -2; }
-    memset(lo->e, 0xff, lo->cap * sizeof *lo->e);   /* keys SIZE_MAX, every one */
-    at = 0;
-    for (i = 0; i < L->count; i++) {
-        int j, n = L->points[i];
-        float lev = L->level[i];
-        if (n < 0) n = 0;
-        if (lev != 0.0f && !(has_nd && lev == (float) nd))
-            for (j = 0; j + 1 < n; j++) {
-                const double *a = L->xy + 2 * (at + j);
-                double x0 = a[0], y0 = a[1], dx = a[2] - a[0], dy = a[3] - a[1];
-                double l2 = dx * dx + dy * dy, tmx, tmy, tdx, tdy;
-                long cx, cy, ex, ey;
-                /* nothing to walk: a segment not a number, or wholly off the
-                 * raster to one side (lines in another projection, say) */
-                if (!isfinite(x0) || !isfinite(y0) || !isfinite(a[2]) || !isfinite(a[3])
-                    || (x0 < 0 && a[2] < 0) || (y0 < 0 && a[3] < 0)
-                    || (x0 >= cols && a[2] >= cols) || (y0 >= rows && a[3] >= rows))
-                    continue;
-                cx = (long) floor(x0); cy = (long) floor(y0);
-                ex = (long) floor(a[2]); ey = (long) floor(a[3]);
-                int sx = dx > 0 ? 1 : -1, sy = dy > 0 ? 1 : -1;
-                long guard = labs(ex - cx) + labs(ey - cy) + 2;
-                tdx = dx != 0 ? fabs(1.0 / dx) : HUGE_VAL;
-                tdy = dy != 0 ? fabs(1.0 / dy) : HUGE_VAL;
-                tmx = dx != 0 ? ((double) (cx + (sx > 0)) - x0) / dx : HUGE_VAL;
-                tmy = dy != 0 ? ((double) (cy + (sy > 0)) - y0) / dy : HUGE_VAL;
-                for (; guard >= 0; guard--) {
-                    if (cx >= 0 && cx < cols && cy >= 0 && cy < rows) {
-                        size_t k = (size_t) cy * cols + (size_t) cx;
-                        if (cons[k] == lev) {
-                            double px = cx + 0.5, py = cy + 0.5, u;
-                            u = l2 > 0 ? ((px - x0) * dx + (py - y0) * dy) / l2 : 0;
-                            if (u < 0) u = 0;
-                            if (u > 1) u = 1;
-                            if (lineoff_put(lo, k, (float) (px - (x0 + u * dx)),
-                                            (float) (py - (y0 + u * dy))) != 0) {
-                                lineoff_free(lo);
-                                return -2;
-                            }
-                        }
-                    }
-                    if (cx == ex && cy == ey) break;
-                    if (tmx < tmy) { cx += sx; tmx += tdx; }
-                    else { cy += sy; tmy += tdy; }
-                }
-            }
-        at += (size_t) n;
+    if (!lo->e) { free(start); lineoff_free(lo); return -2; }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for (s = 0; s < (long long) lo->cap; s += 4096) {
+        size_t m = lo->cap - (size_t) s < 4096 ? lo->cap - (size_t) s : 4096;
+        memset(lo->e + s, 0xff, m * sizeof *lo->e);   /* keys SIZE_MAX, every one */
     }
+    if (start[L->count] > UINT32_MAX) { free(start); lineoff_free(lo); return -2; }
+    /*
+     * The lines walked at once, on every thread. A cell takes the nearest
+     * segment's point, the first segment of equals: kept while walking as
+     * the square of the distance, its bits above the segment's index below
+     * - a positive float orders as its bits do - and the least of them kept
+     * by compare and swap. Its offset is worked out from that segment
+     * afterwards, so the table is the one walking the lines in order makes.
+     * It cannot fill: it was sized for every cell visited.
+     */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 16) reduction(+:full) if (L->count > 64)
+#endif
+    for (i = 0; i < L->count; i++) {
+        int n = L->points[i];
+        long j;
+        float lev = L->level[i];
+        if (full || n < 2 || lev == 0.0f || (has_nd && lev == (float) nd)) continue;
+        for (j = 0; j + 1 < n; j++) {
+            size_t seg = start[i] + (size_t) j;
+            const double *a = L->xy + 2 * seg;
+            double x0 = a[0], y0 = a[1], dx = a[2] - a[0], dy = a[3] - a[1];
+            double tmx, tmy, tdx, tdy;
+            long cx, cy, ex, ey, guard;
+            int sx, sy;
+            if (line_off_raster(a, cols, rows)) continue;
+            cx = (long) floor(x0); cy = (long) floor(y0);
+            ex = (long) floor(a[2]); ey = (long) floor(a[3]);
+            sx = dx > 0 ? 1 : -1; sy = dy > 0 ? 1 : -1;
+            guard = labs(ex - cx) + labs(ey - cy) + 2;
+            tdx = dx != 0 ? fabs(1.0 / dx) : HUGE_VAL;
+            tdy = dy != 0 ? fabs(1.0 / dy) : HUGE_VAL;
+            tmx = dx != 0 ? ((double) (cx + (sx > 0)) - x0) / dx : HUGE_VAL;
+            tmy = dy != 0 ? ((double) (cy + (sy > 0)) - y0) / dy : HUGE_VAL;
+            for (; guard >= 0; guard--) {
+                if (cx >= 0 && cx < cols && cy >= 0 && cy < rows) {
+                    size_t k = (size_t) cy * cols + (size_t) cx;
+                    if (cons[k] == lev) {
+                        float ox, oy, d2;
+                        uint32_t bits;
+                        uint64_t want, was;
+                        size_t h, probes;
+                        line_point(a, cx, cy, &ox, &oy);
+                        d2 = ox * ox + oy * oy;
+                        memcpy(&bits, &d2, sizeof bits);
+                        want = (uint64_t) bits << 32 | (uint32_t) seg;
+                        h = (k ^ (k / lo->cap)) & (lo->cap - 1);
+                        for (probes = 0; probes < lo->cap; probes++) {
+                            size_t key = SIZE_MAX;
+                            LineCell *c = lo->e + h;
+                            if (__atomic_compare_exchange_n(&c->key, &key, k, 0,
+                                                            __ATOMIC_RELAXED, __ATOMIC_RELAXED)
+                                || key == k)
+                                break;
+                            h = (h + 1) & (lo->cap - 1);
+                        }
+                        if (probes == lo->cap) { full = 1; break; }
+                        was = __atomic_load_n(&lo->e[h].best, __ATOMIC_RELAXED);
+                        while (want < was
+                               && !__atomic_compare_exchange_n(&lo->e[h].best, &was, want, 1,
+                                                               __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+                            ;
+                    }
+                }
+                if (cx == ex && cy == ey) break;
+                if (tmx < tmy) { cx += sx; tmx += tdx; }
+                else { cy += sy; tmy += tdy; }
+            }
+        }
+    }
+    free(start);
+    if (full) { lineoff_free(lo); return -2; }
+    /* each cell's offset, from the segment it kept */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(+:kept)
+#endif
+    for (s = 0; s < (long long) lo->cap; s++) {
+        LineCell *c = lo->e + s;
+        if (c->key != SIZE_MAX) {
+            uint32_t bits = (uint32_t) (c->best >> 32);
+            size_t seg = (size_t) (uint32_t) c->best;
+            float ox, oy;
+            line_point(L->xy + 2 * seg, (long) (c->key % (size_t) cols),
+                       (long) (c->key / (size_t) cols), &ox, &oy);
+            c->ox = ox; c->oy = oy;
+            memcpy(&c->d2, &bits, sizeof bits);
+            kept++;
+        }
+    }
+    lo->n = (size_t) kept;
     if (line_fill(lo, cons, has_nd, nd, cols, rows) != 0) {
         lineoff_free(lo);
         return -2;
