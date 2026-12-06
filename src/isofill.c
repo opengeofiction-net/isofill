@@ -1453,6 +1453,178 @@ static void wall_values(float *z, unsigned char *fx, int cols, int rows)
  */
 
 #define FIX_ZERO 4               /* fx: held at zero - outside the mask, water, the void */
+#define HOLD_K 5                 /* fx: EXPERIMENT, held while the plate runs */
+
+/* v zeroed over the tiles of T, or all of it (T NULL), in parallel */
+static void tp_zero(float *v, int cols, int rows, const Tiles *T, size_t m)
+{
+    if (!T) {
+        long long j, n = (long long) m;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+        for (j = 0; j < n; j++) v[j] = 0.0f;
+        return;
+    }
+    {
+        int i;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 8)
+#endif
+        for (i = 0; i < T->n; i++) {
+            int y0, y1, x0, x1, yy;
+            TILE_BOUNDS(T, i, cols, rows, y0, y1, x0, x1);
+            for (yy = y0; yy < y1; yy++)
+                memset(v + (size_t) yy * cols + x0, 0, (size_t) (x1 - x0) * sizeof *v);
+        }
+    }
+}
+
+/*
+ * The free cells within a cell of one where the first fill kinks harder than
+ * `kink` metres - |L v|, the four neighbours' sum less four times the cell -
+ * held as it left them (fx HOLD_K). A cliff's top: the plate, asked to bend
+ * least there, throws the plateau up over its edge, 680 m on ellarca's drawn
+ * edge. flag is cols*rows bytes of scratch. Returns how many were held.
+ */
+static size_t hold_kinks(const float *v, unsigned char *fx, unsigned char *flag, int cols, int rows,
+                         float kink)
+{
+    int yy;
+    size_t held = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for (yy = 0; yy < rows; yy++) {
+        int xx;
+        unsigned char *f = flag + (size_t) yy * cols;
+        if (yy == 0 || yy == rows - 1) { memset(f, 0, (size_t) cols); continue; }
+        f[0] = f[cols - 1] = 0;
+        for (xx = 1; xx < cols - 1; xx++) {
+            size_t j = (size_t) yy * cols + xx;
+            float l = v[j - 1] + v[j + 1] + v[j - cols] + v[j + cols] - 4.0f * v[j];
+            f[xx] = (unsigned char) (l > kink || l < -kink);
+        }
+    }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(+:held)
+#endif
+    for (yy = 0; yy < rows; yy++) {
+        int xx, y0 = yy > 0 ? yy - 1 : 0, y1 = yy < rows - 1 ? yy + 1 : yy;
+        for (xx = 0; xx < cols; xx++) {
+            size_t j = (size_t) yy * cols + xx;
+            int x0 = xx > 0 ? xx - 1 : 0, x1 = xx < cols - 1 ? xx + 1 : xx, a, b, hit = 0;
+            if (fx[j]) continue;
+            for (a = y0; a <= y1 && !hit; a++)
+                for (b = x0; b <= x1; b++)
+                    if (flag[(size_t) a * cols + b]) { hit = 1; break; }
+            if (hit) { fx[j] = HOLD_K; held++; }
+        }
+    }
+    return held;
+}
+
+/*
+ * The free cells further than `band` cells (chessboard) from every fixed cell
+ * that is not held at zero - a contour, a held cell, a kink - held as the
+ * first fill left them (fx HOLD_K). The plate is there to take the crease
+ * out at the contours; the far ground, which the first fill already has
+ * smooth, is where its steps go. a and b are cols*rows bytes of scratch: a
+ * row's widening, then the column's. Returns how many were held.
+ */
+static size_t hold_far(unsigned char *fx, unsigned char *a, unsigned char *b, int cols, int rows, int band)
+{
+    int yy, cx;
+    size_t held = 0;
+    const int CH = 256;                    /* columns a thread takes down the raster */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for (yy = 0; yy < rows; yy++) {
+        const unsigned char *f = fx + (size_t) yy * cols;
+        unsigned char *o = a + (size_t) yy * cols;
+        int xx, n = 0;
+#define SEED(c) (f[c] && f[c] != FIX_ZERO && f[c] != WALL)
+        for (xx = 0; xx < band && xx < cols; xx++) n += SEED(xx);
+        for (xx = 0; xx < cols; xx++) {
+            if (xx + band < cols) n += SEED(xx + band);
+            if (xx - band - 1 >= 0) n -= SEED(xx - band - 1);
+            o[xx] = (unsigned char) (n > 0);
+        }
+#undef SEED
+    }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1)
+#endif
+    for (cx = 0; cx < cols; cx += CH) {
+        int x1 = cx + CH < cols ? cx + CH : cols, w = x1 - cx, xx;
+        int cnt[256];
+        for (xx = 0; xx < w; xx++) {
+            int r2;
+            cnt[xx] = 0;
+            for (r2 = 0; r2 < band && r2 < rows; r2++) cnt[xx] += a[(size_t) r2 * cols + cx + xx];
+        }
+        for (yy = 0; yy < rows; yy++) {
+            const unsigned char *add = yy + band < rows ? a + (size_t) (yy + band) * cols + cx : NULL;
+            const unsigned char *sub = yy - band - 1 >= 0 ? a + (size_t) (yy - band - 1) * cols + cx : NULL;
+            unsigned char *o = b + (size_t) yy * cols + cx;
+            for (xx = 0; xx < w; xx++) {
+                if (add) cnt[xx] += add[xx];
+                if (sub) cnt[xx] -= sub[xx];
+                o[xx] = (unsigned char) (cnt[xx] > 0);
+            }
+        }
+    }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(+:held)
+#endif
+    for (yy = 0; yy < rows; yy++) {
+        size_t j = (size_t) yy * cols, e = j + (size_t) cols;
+        for (; j < e; j++)
+            if (!fx[j] && !b[j]) { fx[j] = HOLD_K; held++; }
+    }
+    return held;
+}
+
+/*
+ * pin bit 4 on every cell the second pass solved (fx 0, pin bits 4 and 8
+ * clear) that joins the zero - outside the mask, the water, the void (fx
+ * FIX_ZERO) - through others like it, four-connected. The plate keeps those
+ * as the second pass left them: past a drawn 0 m line with ground nobody
+ * described beyond it, the plate ran the cliff above on down, 479 m below
+ * sea level on ellarca's edge. One flood, a stack of cells.
+ */
+static int flood_zero(unsigned char *pin, const unsigned char *fx, int cols, int rows)
+{
+    size_t cap = 1 << 16, n = 0, m = (size_t) cols * rows, k;
+    size_t *st = malloc(cap * sizeof *st);
+    if (!st) return -2;
+#define OPEN(j) (!fx[j] && !(pin[j] & 12))
+#define PUSH(j) do { if (n == cap) { size_t *t_ = realloc(st, 2 * cap * sizeof *st); \
+                         if (!t_) { free(st); return -2; } st = t_; cap *= 2; } \
+                     pin[j] |= 4; st[n++] = (j); } while (0)
+    for (k = 0; k < m; k++) {
+        int x, y;
+        if (!OPEN(k)) continue;
+        x = (int) (k % (size_t) cols); y = (int) (k / (size_t) cols);
+        if (!((x > 0 && fx[k - 1] == FIX_ZERO) || (x < cols - 1 && fx[k + 1] == FIX_ZERO)
+              || (y > 0 && fx[k - cols] == FIX_ZERO) || (y < rows - 1 && fx[k + cols] == FIX_ZERO)))
+            continue;
+        PUSH(k);
+        while (n) {
+            size_t j = st[--n];
+            int jx = (int) (j % (size_t) cols), jy = (int) (j / (size_t) cols);
+            if (jx > 0 && OPEN(j - 1)) PUSH(j - 1);
+            if (jx < cols - 1 && OPEN(j + 1)) PUSH(j + 1);
+            if (jy > 0 && OPEN(j - cols)) PUSH(j - cols);
+            if (jy < rows - 1 && OPEN(j + cols)) PUSH(j + cols);
+        }
+    }
+#undef OPEN
+#undef PUSH
+    free(st);
+    return 0;
+}
 #define TP_TOL   0.003f          /* metres: done when a step moves no cell further */
 #define TP_CAP   500             /* steps at most */
 #define TP_PRE   1               /* cycles a Laplace solve, in the preconditioner */
@@ -1522,9 +1694,10 @@ static void mg_smooth(float *u, const float *b, const unsigned char *fx, int col
  * settling). So here the carry is plain, the sweeps up mirror the sweeps
  * down, and the coarsest solve is swept both ways.
  */
+static int g_tp_smooth = CYCLE_SMOOTH, g_tp_levels = 99, g_tp_coarse = CYCLE_COARSE;   /* EXPERIMENT */
 static void mg_cycle(Mg *g, float *u, const float *b, int mir, int wl)
 {
-    int i, n = g->n;
+    int i, n = g->n < g_tp_levels ? g->n : g_tp_levels;
     g->z[0] = u; g->b[0] = (float *) b;
     if (n == 1) {
         mg_smooth(u, b, g->fx[0], g->lc[0], g->lr[0], &g->T[0], CYCLE_COARSE / 2, 0, mir, wl);
@@ -1532,19 +1705,19 @@ static void mg_cycle(Mg *g, float *u, const float *b, int mir, int wl)
         return;
     }
     for (i = 0; i < n - 1; i++) {
-        mg_smooth(g->z[i], g->b[i], g->fx[i], g->lc[i], g->lr[i], &g->T[i], CYCLE_SMOOTH, 0, mir, wl && i == 0);
+        mg_smooth(g->z[i], g->b[i], g->fx[i], g->lc[i], g->lr[i], &g->T[i], g_tp_smooth, 0, mir, wl && i == 0);
         cycle_restrict(g->z[i], g->b[i], g->fx[i], g->lc[i], g->lr[i], &g->T[i],
                        g->b[i + 1], g->fx[i + 1], g->lc[i + 1], g->lr[i + 1], mir, wl && i == 0);
         memset(g->z[i + 1], 0, (size_t) g->lc[i + 1] * g->lr[i + 1] * sizeof *g->z[i + 1]);
     }
     mg_smooth(g->z[n - 1], g->b[n - 1], g->fx[n - 1], g->lc[n - 1], g->lr[n - 1], &g->T[n - 1],
-              CYCLE_COARSE / 2, 0, mir, 0);
+              g_tp_coarse / 2, 0, mir, 0);
     mg_smooth(g->z[n - 1], g->b[n - 1], g->fx[n - 1], g->lc[n - 1], g->lr[n - 1], &g->T[n - 1],
-              CYCLE_COARSE / 2, 1, mir, 0);
+              g_tp_coarse / 2, 1, mir, 0);
     for (i = n - 2; i >= 0; i--) {
         cycle_prolong(g->z[i + 1], g->lc[i + 1], g->lr[i + 1], g->z[i], g->b[i],
                       g->fx[i], g->lc[i], g->lr[i], &g->T[i], NULL, mir, wl && i == 0);
-        mg_smooth(g->z[i], g->b[i], g->fx[i], g->lc[i], g->lr[i], &g->T[i], CYCLE_SMOOTH, 1, mir, wl && i == 0);
+        mg_smooth(g->z[i], g->b[i], g->fx[i], g->lc[i], g->lr[i], &g->T[i], g_tp_smooth, 1, mir, wl && i == 0);
     }
 }
 
@@ -1575,7 +1748,7 @@ static int tp_halo(const Tiles *T, int cols, int rows, Tiles *H)
  * the weight times the cell, the second pass's operator with the sign of the
  * Laplacian */
 static void tp_lap(const float *z, float *w, const unsigned char *fx, int cols, int rows,
-                   const Tiles *T, int mir, int wl)
+                   const Tiles *T, int mir, int wl, const float *c)
 {
     int i;
 #ifdef _OPENMP
@@ -1601,6 +1774,7 @@ static void tp_lap(const float *z, float *w, const unsigned char *fx, int cols, 
                     s += (x < cols - 1) ? z[k + 1]             : 0.0f;
                 }
                 w[k] = s - (edge_diag(x, y, cols, rows, mir) - (float) nw) * z[k];
+                if (c) w[k] *= c[k];
             }
         }
     }
@@ -1609,7 +1783,7 @@ static void tp_lap(const float *z, float *w, const unsigned char *fx, int cols, 
 /* q = L w - t w at the free cells of the tiles, zero at the rest: the thin
  * plate's operator applied, w being L of what it is applied to */
 static void tp_apply(const float *w, float *q, const unsigned char *fx, int cols, int rows,
-                     const Tiles *T, float t, int mir, int wl)
+                     const Tiles *T, float t, int mir, int wl, const float *c)
 {
     int i;
 #ifdef _OPENMP
@@ -1633,7 +1807,7 @@ static void tp_apply(const float *w, float *q, const unsigned char *fx, int cols
                     s += (x > 0)        ? w[k - 1]             : 0.0f;
                     s += (x < cols - 1) ? w[k + 1]             : 0.0f;
                 }
-                q[k] = s - (edge_diag(x, y, cols, rows, mir) - (float) nw) * w[k] - t * w[k];
+                q[k] = s - (edge_diag(x, y, cols, rows, mir) - (float) nw) * w[k] - t * (c ? w[k] / c[k] : w[k]);
             }
         }
     }
@@ -1669,9 +1843,27 @@ static double tp_dot(const float *a, const float *b, const unsigned char *fx, in
 static void tp_precond(Mg *g, const float *r, float *y, float *s, size_t m, int mir, int wl)
 {
     int i;
-    memset(y, 0, m * sizeof *y);
+    /* EXPERIMENT: ISOFILL_TP_PREC 0 Laplace twice (as it was); +-1 one cycle,
+     * the sign given; +-N (N>=2) N-1 symmetric sweeps on the finest level only */
+    static int prec = -999;
+    if (prec == -999) { const char *e = getenv("ISOFILL_TP_PREC"); prec = e ? atoi(e) : 0; }
+    if (prec != 0) {
+        int sg = prec < 0 ? -1 : 1, n = prec < 0 ? -prec : prec;
+        size_t j;
+        tp_zero(s, g->lc[0], g->lr[0], &g->T[0], m);
+        if (n == 1) mg_cycle(g, s, r, mir, wl);
+        else {
+            mg_smooth(s, r, g->fx[0], g->lc[0], g->lr[0], &g->T[0], n - 1, 0, mir, wl);
+            mg_smooth(s, r, g->fx[0], g->lc[0], g->lr[0], &g->T[0], n - 1, 1, mir, wl);
+        }
+        if (sg < 0)
+#pragma omp parallel for schedule(static)
+            for (j = 0; j < m; j++) s[j] = -s[j];
+        return;
+    }
+    tp_zero(y, g->lc[0], g->lr[0], &g->T[0], m);
     for (i = 0; i < TP_PRE; i++) mg_cycle(g, y, r, mir, wl);
-    memset(s, 0, m * sizeof *s);
+    tp_zero(s, g->lc[0], g->lr[0], &g->T[0], m);
     for (i = 0; i < TP_PRE; i++) mg_cycle(g, s, y, mir, wl);
 }
 
@@ -1692,9 +1884,18 @@ static int thin_plate(float *v, unsigned char *fx, unsigned char *pfx, int cols,
                       float tension, int mir, int wl, int pwl)
 {
     size_t m = (size_t) cols * rows, k;
-    float *r = big_alloc(m * sizeof *r, 0), *s = big_alloc(m * sizeof *s, 0);
-    float *p = big_alloc(m * sizeof *p, 0), *q = big_alloc(m * sizeof *q, 0);
+    /* zeroed, every one: the vectors are written only at free cells, and the
+     * Laplacian reads them at the fixed cells beside those - garbage there,
+     * NaN as often as not, was a surface of NaN */
+    float *r = big_alloc(m * sizeof *r, 1), *s = big_alloc(m * sizeof *s, 1);
+    float *p = big_alloc(m * sizeof *p, 1), *q = big_alloc(m * sizeof *q, 1);
     float *w = big_alloc(m * sizeof *w, 1), *y = big_alloc(m * sizeof *y, 1);
+    float *cw = NULL;
+    int hold_k = 0, cap;
+    float tol;
+#ifdef _OPENMP
+    double t_start = omp_get_wtime(), t_last = 0, t_setup = 0, tpt[4] = { 0, 0, 0, 0 };
+#endif
     double *sums = NULL, rs, pq, d1, rsn, beta, rp;
     int it = -2, steps, i;
     const char *logv = getenv("ISOFILL_TP_LOG");
@@ -1703,6 +1904,21 @@ static int thin_plate(float *v, unsigned char *fx, unsigned char *pfx, int cols,
     Mg g;
     memset(&g, 0, sizeof g);
     if (!r || !s || !p || !q || !w || !y) goto out;
+    {
+        const char *e1 = getenv("ISOFILL_TP_SMOOTH"), *e2 = getenv("ISOFILL_TP_LEVELS"), *e3 = getenv("ISOFILL_TP_COARSE");
+        const char *he = getenv("ISOFILL_TP_HOLDK"), *be = getenv("ISOFILL_TP_BAND");
+        float kh = he ? (float) atof(he) : 0.0f;
+        int band = be ? atoi(be) : 0;
+        size_t nk = 0, nb = 0;
+        if (e1) g_tp_smooth = atoi(e1);
+        if (e2) g_tp_levels = atoi(e2);
+        if (e3) g_tp_coarse = atoi(e3);
+        if (kh > 0) nk = hold_kinks(v, fx, (unsigned char *) y, cols, rows, kh);
+        if (band > 0) nb = hold_far(fx, (unsigned char *) y, (unsigned char *) y + m, cols, rows, band);
+        if (nk || nb) hold_k = 1;
+        if (logv) fprintf(stderr, "  thin plate: %zu cells held at kinks over %g m, %zu beyond %d cells\n", nk, kh, nb, band);
+        tp_zero(y, cols, rows, NULL, m);
+    }
     if (!pfx) { pfx = fx; pwl = wl; }
     if (mg_build(&g, pfx, cols, rows, y) != 0) goto out;
     /* the free cells are the same in both, so are the tiles that have them */
@@ -1726,16 +1942,31 @@ static int thin_plate(float *v, unsigned char *fx, unsigned char *pfx, int cols,
     } while (0)
 
     /* the residual: minus the plate's operator applied to v as it stands */
-    tp_lap(v, w, fx, cols, rows, &H, mir, wl);
-    tp_apply(w, r, fx, cols, rows, T, tension, mir, wl);
+    tp_lap(v, w, fx, cols, rows, &H, mir, wl, cw);
+    tp_apply(w, r, fx, cols, rows, T, tension, mir, wl, cw);
     TP_EACH(r[j] = -r[j];);
     tp_precond(&g, r, y, s, m, mir, pwl);
     TP_EACH(p[j] = s[j];);
     rs = tp_dot(r, s, fx, cols, rows, T, sums);
-    for (steps = 0; steps < TP_CAP && rs > 0; steps++) {
+    {
+        /* EXPERIMENT: ISOFILL_TP_CAP N steps at most, ISOFILL_TP_TOL metres */
+        const char *ce = getenv("ISOFILL_TP_CAP"), *te = getenv("ISOFILL_TP_TOL");
+        cap = ce ? atoi(ce) : TP_CAP;
+        tol = te ? (float) atof(te) : TP_TOL;
+    }
+#ifdef _OPENMP
+    t_setup = omp_get_wtime() - t_start;
+    t_last = omp_get_wtime();
+#define TPT(i) do { double t_ = omp_get_wtime(); tpt[i] += t_ - t_last; t_last = t_; } while (0)
+#else
+#define TPT(i) do { } while (0)
+#endif
+    for (steps = 0; steps < cap && rs > 0; steps++) {
         float most = 0.0f, alpha, b32;
-        tp_lap(p, w, fx, cols, rows, &H, mir, wl);
-        tp_apply(w, q, fx, cols, rows, T, tension, mir, wl);
+        TPT(0);
+        tp_lap(p, w, fx, cols, rows, &H, mir, wl, cw);
+        tp_apply(w, q, fx, cols, rows, T, tension, mir, wl, cw);
+        TPT(1);
         pq = tp_dot(p, q, fx, cols, rows, T, sums);
         if (pq <= 0) break;
         rp = tp_dot(r, p, fx, cols, rows, T, sums);
@@ -1762,9 +1993,11 @@ static int thin_plate(float *v, unsigned char *fx, unsigned char *pfx, int cols,
             }
         }
         if (logv) fprintf(stderr, "  thin plate step %d: moved %.4f m; r.s %.4g\n", steps + 1, most, rs);
-        if (most < TP_TOL) { steps++; break; }
+        if (most < tol) { steps++; break; }
         d1 = tp_dot(r, s, fx, cols, rows, T, sums);
+        TPT(2);
         tp_precond(&g, r, y, s, m, mir, pwl);
+        TPT(3);
         rsn = tp_dot(r, s, fx, cols, rows, T, sums);
         beta = (rsn - d1) / rs;
         if (beta < 0 || rsn <= 0) beta = 0;    /* no descent from the preconditioner: start again from it */
@@ -1774,11 +2007,16 @@ static int thin_plate(float *v, unsigned char *fx, unsigned char *pfx, int cols,
     }
 #undef TP_EACH
     it = steps;
+#ifdef _OPENMP
+    fprintf(stderr, "  thin plate: %d steps, %.2f s (operator %.2f, precond %.2f, the rest %.2f; setup %.2f)\n", steps, omp_get_wtime() - t_start,
+            tpt[1], tpt[3], tpt[0] + tpt[2], t_setup);
+#endif
 out:
     mg_free(&g);
     free(H.t); free(sums);
-    big_free(r); big_free(s); big_free(p); big_free(q); big_free(w); big_free(y);
-    (void) k;
+    big_free(r); big_free(s); big_free(p); big_free(q); big_free(w); big_free(y); big_free(cw);
+    if (hold_k)
+        for (k = 0; k < m; k++) if (fx[k] == HOLD_K) fx[k] = 0;
     return it;
 }
 
@@ -1850,7 +2088,14 @@ static int diffuse(elev *v, unsigned char **waterp, unsigned char **maskp,
     if (wallp)  { big_free(*wallp);  *wallp  = NULL; }
     {
         /* the edge not the end of the drawn ground: mirrored, not zero */
+#ifdef _OPENMP
+        double tt0 = omp_get_wtime(), tt1;
+#endif
         int rc = solve_pyramid(v, fx, cols, rows, !edge_void, walls);
+#ifdef _OPENMP
+        tt1 = omp_get_wtime();
+        if (pin) fprintf(stderr, "  timing: pass 2 %.2f s\n", tt1 - tt0);
+#endif
         if (rc == 0 && pin) {
             /* the thin plate holds the constraints and the held cells, and
              * solves again what the first pass answered. What is held at
@@ -1859,19 +2104,26 @@ static int diffuse(elev *v, unsigned char **waterp, unsigned char **maskp,
              * the plate bends the land down to meet the zero beyond it -
              * 916 m along roantra's eastern edge. A shore is held by its
              * own 0 contour. pin remembers which they were (2) */
-            int zw = 0;
-            unsigned char *pfx = big_alloc(cells, 0);
-            if (!pfx) rc = -2;
-            for (k = 0; rc == 0 && k < cells; k++) {
-                if (fx[k] == 1 && !(pin[k] & 1)) fx[k] = 0;
-                pfx[k] = fx[k];
-                if (fx[k] == FIX_ZERO) { fx[k] = WALL; pin[k] |= 2; zw = 1; }
+            /* EXPERIMENT: ISOFILL_TP_MODE 0 zero held as zero, all solved;
+             * 1 zero a wall; 2 zero held as zero, and what the second pass
+             * solved that reaches the zero kept as it left it */
+            const char *me = getenv("ISOFILL_TP_MODE");
+            int mode = me ? atoi(me) : 1, zw = 0;
+            if (mode == 2 && flood_zero(pin, fx, cols, rows) != 0) rc = -2;
+            for (k = 0; k < cells; k++) {
+                if (pin[k] & 4) fx[k] = 1;
+                else if (fx[k] == 1 && !(pin[k] & 1)) fx[k] = 0;
+                if (mode == 1 && fx[k] == FIX_ZERO) { fx[k] = WALL; pin[k] |= 2; zw = 1; }
             }
-            if (rc == 0 && thin_plate(v, fx, pfx, cols, rows, tension, !edge_void, walls || zw, walls) < 0)
+#ifdef _OPENMP
+            fprintf(stderr, "  timing: plate setup in diffuse %.2f s\n", omp_get_wtime() - tt1);
+#endif
+            if (thin_plate(v, fx, NULL, cols, rows, tension, !edge_void, walls || zw, 0) < 0)
                 rc = -2;
-            big_free(pfx);
-            for (k = 0; k < cells; k++)
+            for (k = 0; k < cells; k++) {
                 if (pin[k] & 2) fx[k] = FIX_ZERO;
+                if (pin[k] & 4) fx[k] = 0;
+            }
         }
         if (rc == 0 && walls)
             wall_values(v, fx, cols, rows);
@@ -1987,7 +2239,7 @@ static long long pass1_core(elev *v, int cols, int bh, int margin, int h,
                             const unsigned char *mask, const unsigned char *wall,
                             const Rays *rays, int radius,
                             double grad_min, int barrier, int has_nd, double nd,
-                            elev *out)
+                            elev *out, const unsigned char *skip)
 {
     long long filled = 0;
     int y;
@@ -2052,6 +2304,11 @@ static long long pass1_core(elev *v, int cols, int bh, int margin, int h,
                  */
                 out[k] = have(&b, xx, y + margin)
                     ? b.v[(size_t) (y + margin) * cols + xx] : OUT_OF_REACH;
+                continue;
+            }
+            if (skip && skip[k] && !have(&b, xx, y + margin)) {
+                /* EXPERIMENT: the thin plate solves this cell; declined */
+                out[k] = NO_ELEV;
                 continue;
             }
             val = radius_value(&b, rays, radius, grad_min, barrier, xx, y + margin);
@@ -2190,7 +2447,7 @@ long long isofill_run_layers(const float *constraints, int has_nodata, double no
     if (!v) { rays_free(rays); return -2; }
     memcpy(v, constraints, n * sizeof *v);
     filled = pass1_core(v, cols, rows, 0, rows, mask, wall, rays, p->radius, p->grad_min,
-                        p->barrier, has_nodata, nodata, out);
+                        p->barrier, has_nodata, nodata, out, NULL);
     free(v);
     rays_free(rays);
     /* before the second pass touches it: this is what --no-pass2 would write,
@@ -2222,9 +2479,9 @@ long long isofill_run_layers(const float *constraints, int has_nodata, double no
             pin = malloc(n);
             if (!pin) { free(wbuf); free(mbuf); free(lbuf); return -2; }
             for (k = 0; k < n; k++)
-                pin[k] = (unsigned char) ((has_nodata ? constraints[k] != (float) nodata
-                                                      : constraints[k] != (float) NO_ELEV)
-                                          || (held && is_held(held[k])));
+                pin[k] = (unsigned char) (((has_nodata ? constraints[k] != (float) nodata
+                                                       : constraints[k] != (float) NO_ELEV)
+                                           || (held && is_held(held[k]))));
         }
         if (diffuse(out, &wbuf, &mbuf, wall ? &lbuf : NULL, cols, rows, p->edge_void,
                     pin, (float) p->tension) != 0) {
@@ -2413,8 +2670,8 @@ static long long pass1_band(GDALRasterBandH sb, GDALRasterBandH mb, GDALRasterBa
         if (!wall) { fprintf(stderr, "isofill: out of memory\n"); exit(1); }
         IO_(GDALRasterIO(lb, GF_Read, 0, top, cols, bh, wall, cols, bh, GDT_Byte, 0, 0));
     }
-    filled = pass1_core(v, cols, bh, margin, h, mask, wall, rays, radius, grad_min,
-                        barrier, has_nd, nd, out);
+    filled = pass1_core(v, cols, bh, margin, h, mask, wall, rays, radius, grad_min, 
+                        barrier, has_nd, nd, out, NULL);
     free(wall);
     free(mask);
     free(v);

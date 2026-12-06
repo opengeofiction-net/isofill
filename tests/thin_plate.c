@@ -109,8 +109,11 @@ int main(void)
         if (fill(c, NULL, C, R, 0, 0, z) < 0) { fail("the plane would not fill", 0); return 1; }
         for (y = 0; y < R; y++)
             for (x = 0; x < C; x++)
-                worst = fmax(worst, fabs(z[(size_t) y * C + x] - (1000 - 5 * y)));
-        if (worst > 0.01) fail("a plane is not kept a plane", worst);
+                {
+                    double e = fabs(z[(size_t) y * C + x] - (1000 - 5 * y));
+                    if (!(e <= worst)) worst = e;
+                }
+        if (!(worst <= 0.01)) fail("a plane is not kept a plane", worst);
         printf("thin plate: a plane within %.4f m of itself; ", worst);
     }
 
@@ -139,11 +142,12 @@ int main(void)
             exact(ref, fx, C, R);
             if (fill(c, pass ? water : NULL, C, R, 1, 0, z) < 0) { fail("the random ground would not fill", 0); return 1; }
             for (k = 0; k < n; k++) {
-                worst = fmax(worst, fabs(z[k] - ref[k]));
+                double e = fabs(z[k] - ref[k]);
+                if (!(e <= worst)) worst = e;        /* a NaN is the worst there is */
                 if (fx[k] == 1 && z[k] != c[k]) { fail("a constraint moved", z[k] - c[k]); break; }
                 if (fx[k] == 2 && z[k] != 0) { fail("the sea is not at zero", z[k]); break; }
             }
-            if (worst > 0.02) fail(pass ? "random ground beside a sea is not the thin plate"
+            if (!(worst <= 0.02)) fail(pass ? "random ground beside a sea is not the thin plate"
                                         : "random ground is not the thin plate", worst);
             printf(pass ? ", beside a sea within %.4f m" : "random ground within %.4f m of the exact answer, its constraints kept", worst);
 #ifdef _OPENMP
