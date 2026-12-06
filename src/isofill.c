@@ -2374,8 +2374,11 @@ static int diffuse(elev *v, unsigned char **waterp, unsigned char **maskp,
                 else if (fx[j] == 1 && !(pin[j] & 1)) fx[j] = 0;
             }
             if (rc == 0 && lo) line_hold(v, lo, cols, rows, (float) pp->plate_shift);
+            /* the raster's edge mirrored, whatever the second pass did: the
+             * void inside it is held already, and zero beyond the edge pulled
+             * ground drawn up to it down - 920 m at roantra's eastern edge */
             if (rc == 0 && thin_plate(v, fx, cols, rows, (float) pp->tension, pp->plate_band,
-                                      (float) pp->plate_kink, pp->plate_steps, !edge_void, walls) < 0)
+                                      (float) pp->plate_kink, pp->plate_steps, 1, walls) < 0)
                 rc = -2;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)

@@ -7,10 +7,10 @@
  *   - a plane: ground falling evenly between rows of contours, the edges
  *     mirrored. A plane bends nowhere, so the plate is the plane.
  *   - random ground against a solve in double precision: plain conjugate
- *     gradients on the same equation, run to 1e-10, with the boundary the fill
- *     has - zero beyond the raster's edge. The band and the kink hold off, the
- *     steps unlimited. Once as it is, and once with a sea along one side, held
- *     at zero.
+ *     gradients on the same equation, run to 1e-10, the raster's edge
+ *     mirrored, though the second pass holds zero beyond it. The band and the
+ *     kink hold off, the steps unlimited. Once as it is, and once with a sea
+ *     along one side, held at zero.
  *   - the constraints kept to the bit, and the same answer on one thread as on
  *     all of them, which the golden surface in danu relies on.
  *   - the band: beyond it the second pass's answer stands, to the bit.
@@ -68,20 +68,21 @@ static long long fill(const float *c, const unsigned char *water, int cols, int 
     return fill_with(c, water, NULL, cols, rows, edge_void, threads, 1, 0, 0, 100000, 200, out);
 }
 
-/* L z, zero beyond the edge; a wall (2 in fx) is no neighbour, and has no
- * curvature of its own */
+/* L z, the raster's edge mirrored - a cell beyond it is no neighbour, as the
+ * plate has it whatever the second pass does; a wall (2 in fx) is no
+ * neighbour either, and has no curvature of its own */
 static void lap(const double *z, double *w, const unsigned char *fx, int C, int R)
 {
     int x, y;
     for (y = 0; y < R; y++)
         for (x = 0; x < C; x++) {
             size_t k = (size_t) y * C + x;
-            double s = 0, d = 4;
+            double s = 0, d = 0;
             if (fx[k] == 2) { w[k] = 0; continue; }
-            if (y > 0)     { if (fx[k - C] == 2) d--; else s += z[k - C]; }
-            if (y < R - 1) { if (fx[k + C] == 2) d--; else s += z[k + C]; }
-            if (x > 0)     { if (fx[k - 1] == 2) d--; else s += z[k - 1]; }
-            if (x < C - 1) { if (fx[k + 1] == 2) d--; else s += z[k + 1]; }
+            if (y > 0     && fx[k - C] != 2) { s += z[k - C]; d++; }
+            if (y < R - 1 && fx[k + C] != 2) { s += z[k + C]; d++; }
+            if (x > 0     && fx[k - 1] != 2) { s += z[k - 1]; d++; }
+            if (x < C - 1 && fx[k + 1] != 2) { s += z[k + 1]; d++; }
             w[k] = s - d * z[k];
         }
 }
