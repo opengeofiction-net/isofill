@@ -8,11 +8,15 @@
  *     mirrored. A plane bends nowhere, so the plate is the plane.
  *   - random ground against a solve in double precision: plain conjugate
  *     gradients on the same equation, run to 1e-10, with the boundary the fill
- *     has - zero beyond the raster's edge. Once as it is, and once with a sea
- *     along one side: held at zero, and a wall to the plate, which asks no
- *     curvature across the edge of the drawn ground.
+ *     has - zero beyond the raster's edge. The band and the kink hold off, the
+ *     steps unlimited. Once as it is, and once with a sea along one side, held
+ *     at zero.
  *   - the constraints kept to the bit, and the same answer on one thread as on
  *     all of them, which the golden surface in danu relies on.
+ *   - the band: beyond it the second pass's answer stands, to the bit.
+ *   - the lines: an oblique plane burned as contours is a staircase; with its
+ *     lines the plate comes much nearer the plane, and is the same on one
+ *     thread as on all.
  */
 #include <math.h>
 #include <stdio.h>
@@ -33,17 +37,33 @@ static void fail(const char *what, double got)
     failed = 1;
 }
 
+static long long fill_with(const float *c, const unsigned char *water, const isofill_lines *ln,
+                           int cols, int rows, int edge_void, int threads, int plate,
+                           int band, double kink, int steps, int radius, float *out)
+{
+    isofill_params p;
+    isofill_layers L;
+    isofill_params_default(&p);
+    p.radius = radius;
+    p.edge_void = edge_void;
+    p.thin_plate = plate;
+    p.tension = T;
+    p.threads = threads;
+    p.plate_band = band;
+    p.plate_kink = kink;
+    p.plate_steps = steps;
+    memset(&L, 0, sizeof L);
+    L.water = water;
+    L.lines = ln;
+    return isofill_run_layers(c, 0, 0, &L, cols, rows, &p, out, NULL);
+}
+
+/* the plate unbounded: no band, no kink hold, steps until it converges */
 static long long fill(const float *c, const unsigned char *water, int cols, int rows, int edge_void,
                       int threads, float *out)
 {
-    isofill_params p;
-    isofill_params_default(&p);
-    p.radius = 200;              /* every cell in reach: no void to hold at zero */
-    p.edge_void = edge_void;
-    p.thin_plate = 1;
-    p.tension = T;
-    p.threads = threads;
-    return isofill_run(c, 0, 0, NULL, water, cols, rows, &p, out);
+    /* radius 200: every cell in reach, no void to hold at zero */
+    return fill_with(c, water, NULL, cols, rows, edge_void, threads, 1, 0, 0, 100000, 200, out);
 }
 
 /* L z, zero beyond the edge; a wall (2 in fx) is no neighbour, and has no
@@ -118,14 +138,14 @@ int main(void)
     }
 
     /* random ground against conjugate gradients in double; then with a sea
-     * along the left, held at zero and a wall to the plate */
+     * along the left, held at zero */
     {
         enum { C = 96, R = 80, SEA = 18 };
         static float c[C * R], z[C * R], z1[C * R];
         static double ref[C * R];
         static unsigned char fx[C * R], water[C * R];
         size_t k, n = (size_t) C * R;
-        int pass;
+        int pass, held = 0;
         for (pass = 0; pass < 2; pass++) {
             unsigned s = 12345;
             double worst = 0;
@@ -137,19 +157,48 @@ int main(void)
                 ref[k] = fx[k] ? (double) ((s >> 16) % 1000) : 0.0;
                 c[k] = fx[k] ? (float) ref[k] : NO_ELEV;
                 water[k] = (unsigned char) sea;
-                if (sea) { fx[k] = 2; ref[k] = 0; }
+                if (sea) { fx[k] = 1; ref[k] = 0; c[k] = NO_ELEV; }
+            }
+            if (pass) {
+                /* the edge rule: what the second pass solved that joins the
+                 * sea is held at the second pass's answer */
+                static float p1[C * R], z2[C * R];
+                static int stack[C * R];
+                isofill_params pr;
+                isofill_layers L;
+                int top = 0;
+                isofill_params_default(&pr);
+                pr.radius = 200;
+                memset(&L, 0, sizeof L);
+                L.water = water;
+                if (isofill_run_layers(c, 0, 0, &L, C, R, &pr, z2, p1) < 0) { fail("the second pass would not fill", 0); return 1; }
+                for (k = 0; k < n; k++)
+                    if (water[k]) stack[top++] = (int) k;
+                while (top) {
+                    int j = stack[--top], d;
+                    int nb[4] = { j - C, j + C, (j % C) ? j - 1 : -1, (j % C) < C - 1 ? j + 1 : -1 };
+                    for (d = 0; d < 4; d++) {
+                        int q = nb[d];
+                        if (q < 0 || q >= (int) n || fx[q]) continue;
+                        if (p1[q] != -32768.0f && p1[q] != -32767.0f && p1[q] != -32766.0f) continue;
+                        fx[q] = 3; ref[q] = z2[q]; stack[top++] = q;
+                    }
+                }
+                held = 0;
+                for (k = 0; k < n; k++) held += fx[k] == 3;
             }
             exact(ref, fx, C, R);
             if (fill(c, pass ? water : NULL, C, R, 1, 0, z) < 0) { fail("the random ground would not fill", 0); return 1; }
             for (k = 0; k < n; k++) {
                 double e = fabs(z[k] - ref[k]);
                 if (!(e <= worst)) worst = e;        /* a NaN is the worst there is */
-                if (fx[k] == 1 && z[k] != c[k]) { fail("a constraint moved", z[k] - c[k]); break; }
-                if (fx[k] == 2 && z[k] != 0) { fail("the sea is not at zero", z[k]); break; }
+                if (water[k]) { if (z[k] != 0) { fail("the sea is not at zero", z[k]); break; } }
+                else if (fx[k] == 1 && z[k] != c[k]) { fail("a constraint moved", z[k] - c[k]); break; }
             }
             if (!(worst <= 0.02)) fail(pass ? "random ground beside a sea is not the thin plate"
                                         : "random ground is not the thin plate", worst);
-            printf(pass ? ", beside a sea within %.4f m" : "random ground within %.4f m of the exact answer, its constraints kept", worst);
+            if (pass) printf(", beside a sea (%d held by the edge rule)", held);
+            printf(pass ? " within %.4f m" : "random ground within %.4f m of the exact answer, its constraints kept", worst);
 #ifdef _OPENMP
             {
                 int all = omp_get_max_threads();
@@ -159,6 +208,96 @@ int main(void)
             }
 #endif
         }
+        printf("\n");
+    }
+
+    /* the band: cells further than it from a constraint keep the second
+     * pass's answer. A short radius, so the second pass answers some */
+    {
+        enum { C = 120, R = 100, B = 3 };
+        static float c[C * R], z0[C * R], z[C * R];
+        static unsigned char near[C * R];
+        size_t k, n = (size_t) C * R;
+        unsigned s = 777;
+        long long kept = 0, moved = 0;
+        int x, y, dx, dy;
+        for (k = 0; k < n; k++) {
+            s = s * 1103515245u + 12345u;
+            c[k] = ((s >> 16) % 97) == 0 ? (float) ((s >> 8) % 800) : NO_ELEV;
+        }
+        memset(near, 0, sizeof near);
+        for (y = 0; y < R; y++)
+            for (x = 0; x < C; x++)
+                if (c[(size_t) y * C + x] != NO_ELEV)
+                    for (dy = -B; dy <= B; dy++)
+                        for (dx = -B; dx <= B; dx++)
+                            if (y + dy >= 0 && y + dy < R && x + dx >= 0 && x + dx < C)
+                                near[(size_t) (y + dy) * C + x + dx] = 1;
+        if (fill_with(c, NULL, NULL, C, R, 0, 0, 0, 0, 0, 0, 6, z0) < 0
+            || fill_with(c, NULL, NULL, C, R, 0, 0, 1, B, 0, 100, 6, z) < 0) {
+            fail("the band would not fill", 0); return 1;
+        }
+        for (k = 0; k < n; k++) {
+            if (near[k]) { moved += z[k] != z0[k]; continue; }
+            if (z[k] != z0[k]) { fail("a cell beyond the band moved", z[k] - z0[k]); break; }
+            kept++;
+        }
+        if (!kept || !moved) fail("the band test proves nothing", (double) kept);
+        printf("thin plate: band %d keeps %lld cells beyond it to the bit, solves %lld within\n",
+               B, kept, moved);
+    }
+
+    /* the lines: z = 100 + 2.5 x + 1.5 y at cell centres, contours every 20 m
+     * burned into the cells their lines cross */
+    {
+        enum { C = 160, R = 120, NL = 40 };
+        static float c[C * R], z0[C * R], z[C * R], z1[C * R], lev[NL];
+        static double xy[NL * 2 * 2];
+        static int pts[NL];
+        isofill_lines ln;
+        size_t k;
+        int i, x, y, nl = 0;
+        double e0 = 0, e1 = 0, w0 = 0, w1 = 0;
+        long long m = 0;
+        for (k = 0; k < (size_t) C * R; k++) c[k] = NO_ELEV;
+        for (i = 1; nl < NL; i++) {
+            double L = 100 + 20.0 * i, t;
+            /* 2.5 x + 1.5 y = L - 100, from the top edge (y 0) or the left */
+            double xa = (L - 100) / 2.5, ya = 0, xb = 0, yb = (L - 100) / 1.5;
+            if (xa > C) { ya = (L - 100 - 2.5 * C) / 1.5; xa = C; }
+            if (yb > R) { xb = (L - 100 - 1.5 * R) / 2.5; yb = R; }
+            if (ya >= R || xb >= C) break;
+            xy[4 * nl] = xa; xy[4 * nl + 1] = ya; xy[4 * nl + 2] = xb; xy[4 * nl + 3] = yb;
+            pts[nl] = 2; lev[nl] = (float) L;
+            for (t = 0; t <= 1; t += 1e-4) {
+                int cx = (int) floor(xa + t * (xb - xa)), cy = (int) floor(ya + t * (yb - ya));
+                if (cx >= 0 && cx < C && cy >= 0 && cy < R) c[(size_t) cy * C + cx] = (float) L;
+            }
+            nl++;
+        }
+        ln.count = nl; ln.points = pts; ln.xy = xy; ln.level = lev;
+        if (fill_with(c, NULL, NULL, C, R, 0, 0, 1, 8, 40, 10, 40, z0) < 0
+            || fill_with(c, NULL, &ln, C, R, 0, 0, 1, 8, 40, 10, 40, z) < 0) {
+            fail("the lines would not fill", 0); return 1;
+        }
+        /* away from the edges, where the mirror bends the plane */
+        for (y = 10; y < R - 10; y++)
+            for (x = 10; x < C - 10; x++) {
+                double p = 100 + 2.5 * (x + 0.5) + 1.5 * (y + 0.5);
+                double a = fabs(z0[(size_t) y * C + x] - p), b = fabs(z[(size_t) y * C + x] - p);
+                e0 += a * a; e1 += b * b; m++;
+                if (a > w0) w0 = a;
+                if (b > w1) w1 = b;
+            }
+        e0 = sqrt(e0 / m); e1 = sqrt(e1 / m);
+        if (!(e1 < 0.25 * e0)) fail("the lines do not take the staircase out", e1 / e0);
+        printf("thin plate: an oblique plane %.3f m rms from itself (worst %.2f), %.3f (worst %.2f) with its lines",
+               e0, w0, e1, w1);
+#ifdef _OPENMP
+        if (fill_with(c, NULL, &ln, C, R, 0, 1, 1, 8, 40, 10, 40, z1) < 0) { fail("one thread would not fill", 0); return 1; }
+        if (memcmp(z, z1, sizeof z) != 0) fail("one thread and all of them disagree, with lines", 0);
+        else printf(", the same on one thread");
+#endif
         printf("\n");
     }
     return failed;

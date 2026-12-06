@@ -1,3 +1,17 @@
+isofill (0.17.0) unstable; urgency=medium
+
+  * --thin-plate takes the staircase out of steep slopes (danu #408): the
+    contour lines (--lines, isofill_layers.lines) hold each contour cell at
+    its line's level carried to the cell's centre, and the plate is solved
+    within --plate-band cells of the contours, at most --plate-steps steps.
+  * The plate leaves alone ground the second pass solved beside the zero
+    (a 479 m trench below a drawn 0 m line on ellarca) and the cells at a
+    kink of more than --plate-kink metres (a cliff's top thrown up 680 m).
+  * Cost on ellarca at 1": 69.4 s to 77.6 s, 5.4 GB to 7.5 GB. Nothing
+    changes without --thin-plate, to the bit.
+
+ -- Lee Kindness <wangi@opengeofiction.net>  Sun, 06 Dec 2026 23:30:00 +0000
+
 isofill (0.16.1) unstable; urgency=medium
 
   * A wall stops the void's flood, and a cell beside one that sees nothing
