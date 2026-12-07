@@ -81,7 +81,9 @@ see *Held cells* below. `isofill_hold()` is what it does between its passes,
 for a caller that runs them apart: `isofill_run_ex()` with pass 2 off, then
 `isofill_hold()`, then `isofill_diffuse()` is `isofill_run_held()` to the bit. `isofill_run_layers()`
 takes every input beside the constraints in one struct, the wall among them,
-and `isofill_diffuse_wall()` is the second pass with walls.
+and `isofill_diffuse_wall()` is the second pass with walls. `isofill_diffuse_plate()`
+(0.17.0) is the second pass and then the thin plate, for a box cut out of a
+larger surface: the caller's rim held by a `keep` mask, two cells deep.
 
 `isofill_params_default()` hands out the command line's defaults, and that
 includes the threads: a `threads` of zero or less means all but two, the same
@@ -110,6 +112,11 @@ one it was built against, and `isofill --version` prints the same string.
 | `--water FILE` | a raster the size of the constraints: where it is not zero the cell is water, held at zero by `--pass2 diffuse` |
 | `--wall FILE` | a raster the size of the constraints: where it is not zero the cell is a wall - a cliff. The first pass does not see past it and the second does not diffuse across it; see *Walls* below |
 | `--held FILE` | a Float32 raster the size of the constraints: where it has a value - not its nodata, not NaN - the cell is held at that value by the second pass. The first pass does not see it; see *Held cells* below |
+| `--thin-plate T` | after the second pass, the surface that bends least through the constraints and held cells, with tension `T`: the first pass's answers solved again. In core only; see *The thin plate* below |
+| `--lines FILE` | with `--thin-plate`: the contour lines the constraints were burned from (layer `contour`, field `ele`), so each contour cell is held at its line's level carried to the cell's centre. See *The thin plate* |
+| `--plate-band N` | the plate solves the cells within `N` of a constraint; beyond, the second pass's answer stands. 0 every cell. Default 8 |
+| `--plate-kink M` | hold the second pass's answer within a cell of where it kinks by more than `M` metres - a cliff's top. 0 none. Default 40 |
+| `--plate-steps N` | the plate's steps at most. Default 10 |
 | `--no-edge-void` | the raster's edge is not the end of the drawn ground: unreached ground there is solved, the edge mirrored, not held at zero. For a raster that is a piece of a larger area; see *The edge* below |
 | `--max-mem MB` | above this, the first pass works band by band and the second keeps what will not fit in files beside the output - the same answer either way. Default 4096; see below |
 | `--threads N` | default: all but two |
@@ -251,6 +258,80 @@ one more, and both are counted towards `--max-mem`; out of core it goes into the
 at a time, and the reach marks, a byte a cell, are kept where the second pass
 keeps its arrays. `tests/pass2_ooc` holds a river in its fixture, so the two agree to
 the bit with it too.
+
+### The thin plate
+
+`--thin-plate T`, `thin_plate` and `tension` in `isofill_params`, is a third
+pass. It runs after the second pass and keeps the constraints and the held
+cells, with outside `--mask`, `--water` and the void still held at zero.
+Every other cell near them is solved again, including the ones the first pass
+answered. The surface it solves for is the one that bends least: it minimises
+the squared Laplacian (the curvature) plus `T` times the squared gradient,
+summed over the ground.
+
+The first two passes hold each answered cell at its own steepest pair, and
+Laplace creases at every cell it holds. A contour cell is also held at its
+level at the cell's centre, where the line can run half a cell off it. On 25 m
+contours a cell or two apart, that is metres of error at every cell of the
+line, in the pattern of its raster steps. The slope map shows it as a
+staircase down every steep face, and the hillshade as streaks (danu #408). The
+thin plate counts curvature at the held cells too, which takes the crease out
+of them.
+
+**The lines** (0.17.0). `--lines`, or `lines` in `isofill_layers`, are the
+contours the constraints were burned from, in cells. Each contour cell is then
+held at its line's level carried to the cell's centre along the slope - the
+second pass's gradient there, smoothed over 5x5 cells, times the offset from
+the nearest point of its line - and no more than 12.5 m (`plate_shift`) from
+its level. A burned cell is matched to the segments of its own level that
+cross it, or, where the burn took a cell its line only clips, to a matched
+neighbour's point on the line. Cells no line of their level reaches keep the
+level: a spot height, a lake's shore. So do 0 m lines: a shore is where it is
+drawn. On an oblique plane burned as 20 m contours (`tests/thin_plate`) the
+plate alone is 1.2 m rms from the plane and with its lines 0.07 m. Measured on a
+box of gobras at 1": the published surface was off the drawn lines by a median
+of 1.83 m and 6.29 m at the 95th percentile, and 0.40 m and 3.16 m with the
+lines.
+
+**What it leaves alone.** Before it starts the plate also holds:
+
+- cells the second pass solved that join the zero - the sea, outside the mask,
+  the void - at the second pass's answer. Past a drawn 0 m line with ground
+  nobody described beyond it, the plate ran the cliff above on down, 479 m
+  below the sea on ellarca's edge;
+- cells within one of a kink of more than `--plate-kink` metres in the second
+  pass's surface, `|L z|`: a cliff's top, which the plate, asked to bend least,
+  threw up over the edge - 680 m on ellarca. At 40 m a lip of up to 30 m or so
+  is left above some coastal cliffs;
+- cells further than `--plate-band` from a constraint or a held cell. The
+  crease is within a few cells of the contours; far ground the second pass has
+  smooth already, and it is where nearly all the steps went - a free region a
+  kilometre across takes hundreds. 8 is 240 m at 1"; a caller at 3" wants 3 or 4.
+
+The tension keeps the plate from overshooting. With none, a plate swings past
+its supports: a summit rises above its last contour and a basin dips below it.
+The gradient term pulls it back towards the second pass's membrane. 0.1 is
+where the spike started; `T` is in the units of the grid, per cell squared.
+
+It is a fourth-order problem, and relaxation is hopeless on one. It is solved
+by conjugate gradients, preconditioned by a light multigrid cycle run twice,
+because the plate's operator is nearly the Laplacian squared. The cycles'
+line search makes the preconditioner vary from step to step, so the conjugate
+gradients are the flexible kind. It starts from the second pass's surface and
+stops after `--plate-steps` steps or when a step moves no cell by 3 mm. Walls,
+the mirrored edge and the zero beyond the raster's edge are the second pass's.
+With the band, ten steps on ellarca at 1" is within 0.13 m of the settled
+plate at the 99th percentile; without it, early steps are worse than no plate.
+
+What it costs, on util (24 cores): ellarca at 3", 6001x3601, radius 20, band 4,
+six steps - the fill 2.0 s, with the plate and lines 2.5 s. At 1",
+18001x10801, radius 60, band 8, ten steps - 69.4 s and 77.6 s, and 5.4 GB to
+7.5 GB. `tests/thin_plate` holds a plane, random ground against conjugate
+gradients in double precision (band, kink and step limit off), the band, the
+lines, and the same answer on one thread as on all.
+
+It is in core only: above `--max-mem` the binary refuses it, rather than
+paging six more floats a cell.
 
 ### The edge
 

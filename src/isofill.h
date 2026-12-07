@@ -11,7 +11,7 @@
 #ifndef ISOFILL_H
 #define ISOFILL_H
 
-#define ISOFILL_VERSION "0.16.1"
+#define ISOFILL_VERSION "0.17.0"
 
 /* The value a constraints cell holds when it is not a constraint and no
  * nodata value is given; also what --no-pass2 leaves in cells it declined.
@@ -34,6 +34,26 @@ typedef struct {
                         * editor's working set inside its zone - has ground
                         * beyond its edge, and says where it has none by
                         * leaving those edge cells out of the mask */
+    int thin_plate;    /* 1: --thin-plate, after the second pass the surface
+                        * that bends least through the constraints and the
+                        * held cells, the first pass's answers solved again */
+    double tension;    /* its tension: 0 the pure thin plate, larger towards
+                        * the second pass's membrane; below 0 taken as 0.
+                        * Default 0.1 */
+    int plate_band;    /* the plate solves the cells within this many of a
+                        * constraint or a held cell; further out the second
+                        * pass's answer stands. 0: every cell. Default 8 -
+                        * 240 m at 1 arcsecond; a caller at a coarser grid
+                        * wants it in proportion */
+    double plate_kink; /* metres: a cell where the second pass's surface
+                        * kinks by more - |L z| - and the cells beside it,
+                        * the plate holds as that left them: a cliff's top,
+                        * which it would throw up over the edge. 0: none.
+                        * Default 40 */
+    int plate_steps;   /* the plate's steps at most. Default 10 */
+    double plate_shift;/* metres: the furthest a contour cell is moved from
+                        * its level by its line's offset (isofill_lines).
+                        * 0: no limit. Default 12.5 */
 } isofill_params;
 
 /* A version string, so a caller can refuse a library that is not the one it
@@ -148,11 +168,36 @@ long long isofill_run_held(const float *constraints, int has_nodata, double noda
  *                 reach (0.16.1). A wall cell that is a constraint is a
  *                 constraint.
  */
+/*
+ * The contour lines the constraints were burned from, for the thin plate.
+ * A contour cell is held at its level at the cell's centre, and the line runs
+ * anywhere in the cell; with its line, the plate holds it instead at its
+ * level carried to the centre along the slope of the second pass's surface -
+ * which is what takes the staircase out of a burned contour (danu #408).
+ * Each cell is matched to the segments of its own level that cross it; a
+ * cell none crosses, and every cell of level 0, keeps its level.
+ *   count   lines
+ *   points  count ints: each line's number of points
+ *   xy      x, y pairs, every line's points one after another, in cells:
+ *           x the column and y the row, the raster's top left corner 0, 0
+ *           and cell (c, r) the square from c, r to c + 1, r + 1
+ *   level   count floats: each line's level, as the constraints hold it -
+ *           a level burned into whole metres is passed in whole metres
+ * Used only with thin_plate set.
+ */
+typedef struct {
+    int count;
+    const int *points;
+    const double *xy;
+    const float *level;
+} isofill_lines;
+
 typedef struct {
     const unsigned char *mask;
     const unsigned char *water;
     const float *held;
     const unsigned char *wall;
+    const isofill_lines *lines;   /* 0.17.0 */
 } isofill_layers;
 
 /*
@@ -211,5 +256,30 @@ int isofill_diffuse(float *surface, const unsigned char *mask,
 int isofill_diffuse_wall(float *surface, const unsigned char *mask,
                          const unsigned char *water, const unsigned char *wall,
                          int cols, int rows);
+
+/*
+ * The second pass and then the thin plate over a box (0.17.0), as
+ * isofill_run_layers runs them after its first pass: for a caller that runs
+ * the passes apart, solving a box cut out of a larger surface.
+ *   surface      what the first pass left, the held cells written in
+ *                (isofill_hold) and the rim from the last whole answer, as
+ *                for isofill_diffuse; solved in place
+ *   constraints  the box's constraints, has_nodata and nodata as for
+ *                isofill_run: what the plate holds, and what the lines are
+ *                matched to
+ *   layers       mask, water, wall, held and lines, any NULL, as for
+ *                isofill_run_layers
+ *   keep         cols*rows bytes or NULL: where not zero the plate holds the
+ *                cell at the value surface carries - the caller's rim. The
+ *                plate is fourth order: hold two cells deep, or the first
+ *                ring free bends to whatever is beyond the box
+ *   params       thin_plate and its settings, and edge_void for both passes
+ *                (1 is isofill_diffuse_wall's); radius and the rest unused
+ * Without thin_plate it is isofill_diffuse_wall with edge_void as given.
+ * Returns 0, -1 for bad arguments, -2 for out of memory.
+ */
+int isofill_diffuse_plate(float *surface, const float *constraints, int has_nodata, double nodata,
+                          const isofill_layers *layers, const unsigned char *keep,
+                          int cols, int rows, const isofill_params *params);
 
 #endif

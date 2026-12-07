@@ -11,3 +11,5 @@ tests/pass2_solved.exe
 tests/pass2_ooc
 tests/pass2_ooc.exe
 tests/isofill-pass2-ooc-*
+tests/thin_plate
+tests/thin_plate.exe
