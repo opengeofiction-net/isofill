@@ -3231,7 +3231,7 @@ static void usage(void)
         "                 (0.1 is a good start): the first pass's answers solved\n"
         "                 again, so the slope does not crease at every contour.\n"
         "                 A contour cell is moved off its level by --lines at\n"
-        "                 most 12.5 m. In core only\n"
+        "                 most 12.5 m\n"
         "  --lines FILE   the contour lines the constraints were burned from\n"
         "                 (layer contour, field ele): the plate holds each\n"
         "                 contour cell at its line's level carried to the\n"
