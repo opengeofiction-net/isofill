@@ -23,6 +23,8 @@
  *     the lines stays at zero.
  *   - a box (isofill_diffuse_plate): cut out of the first pass, its rim held
  *     two deep at the whole plate's answer, it solves back to that answer.
+ *   - what it costs (isofill_plate_mb): six floats a cell only within two
+ *     tiles of a value, and every tile when not told which.
  */
 #include <math.h>
 #include <stdio.h>
@@ -436,6 +438,29 @@ int main(void)
             }
         if (!(worst <= 0.02)) fail("a box held at its rim is not the whole plate", worst);
         printf("thin plate: a box held two deep at its rim within %.4f m of the whole\n", worst);
+    }
+    /* what it costs: six floats a cell only within two tiles of a value */
+    {
+        enum { TW = 20, TH = 10, C = TW * ISOFILL_PLATE_TILE, R = TH * ISOFILL_PLATE_TILE };
+        static float empty[C * ISOFILL_PLATE_TILE], one_value[C * ISOFILL_PLATE_TILE];
+        static unsigned char tiles[TW * TH];
+        double cells = (double) C * R, all, one, want;
+        int y;
+        size_t k;
+        for (k = 0; k < (size_t) C * ISOFILL_PLATE_TILE; k++) empty[k] = one_value[k] = NO_ELEV;
+        empty[5] = NAN;                     /* not a value either */
+        /* one value, in the tile at row 4, column 7: 5 by 5 tiles around it */
+        one_value[(size_t) 10 * C + 7 * ISOFILL_PLATE_TILE + 3] = 120.0f;
+        for (y = 0; y < R; y += ISOFILL_PLATE_TILE)
+            isofill_plate_tiles(y == 4 * ISOFILL_PLATE_TILE ? one_value : empty, 0, 0, C, y,
+                                ISOFILL_PLATE_TILE, tiles);
+        all = isofill_plate_mb(C, R, NULL);
+        one = isofill_plate_mb(C, R, tiles);
+        if (fabs(all - cells * (1 + 8.0 / 3 + 24) / (1024 * 1024)) > 1e-9)
+            fail("isofill_plate_mb without tiles is not six floats, a pin byte and the pyramid a cell", all);
+        want = (cells * (1 + 8.0 / 3) + 25.0 * ISOFILL_PLATE_TILE * ISOFILL_PLATE_TILE * 24) / (1024 * 1024);
+        if (fabs(one - want) > 1e-9) fail("isofill_plate_mb for one value is not its 25 tiles of vectors", one);
+        printf("thin plate: reckoned %.1f MB for one value's 25 tiles, %.1f for every tile\n", one, all);
     }
     return failed;
 }

@@ -79,6 +79,25 @@ void isofill_params_default(isofill_params *p);
 double isofill_whole_mb(int cols, int rows);
 
 /*
+ * What the thin plate adds to that, in megabytes. A pin byte a cell and its
+ * pyramid's third of two floats, everywhere; and six floats a cell, but only
+ * over the tiles of ISOFILL_PLATE_TILE cells it can write - those within two
+ * tiles of a tile holding a constraint or a held cell, the only ones the
+ * plate frees and reads beside. tiles is a byte a tile, ceil(rows / T) by
+ * ceil(cols / T), cleared and then marked by isofill_plate_tiles a block of
+ * rows at a time; NULL reckons every tile written, as the plate did before
+ * its vectors were committed only where written (0.17.0).
+ */
+#define ISOFILL_PLATE_TILE 64
+double isofill_plate_mb(int cols, int rows, const unsigned char *tiles);
+
+/* Mark in tiles those holding a value in block, rows y0 to y0 + h - 1 of a
+ * raster cols wide: a value being anything but nodata (has_nodata) or
+ * ISOFILL_NO_ELEV, and not NaN. For the constraints, and the held values. */
+void isofill_plate_tiles(const float *block, int has_nodata, double nodata,
+                         int cols, int y0, int h, unsigned char *tiles);
+
+/*
  * Fill. constraints is cols*rows floats; a cell is a constraint unless it
  * equals nodata (when has_nodata) or ISOFILL_NO_ELEV (otherwise). mask and water are
  * cols*rows bytes or NULL, with the meaning of --mask and --water. out is

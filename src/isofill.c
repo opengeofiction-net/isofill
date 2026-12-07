@@ -74,6 +74,10 @@
 #endif
 #endif
 
+#if !defined(_WIN32)
+#include <sys/mman.h>              /* madvise, for the library too */
+#endif
+
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -1873,17 +1877,10 @@ static void line_hold(float *v, const unsigned char *fx, const LineOff *lo, int 
 
 #define HOLD_K 5                 /* fx: held as the second pass left it, while the plate runs */
 
-/* v zeroed over the tiles of T, or all of it (T NULL), in parallel */
-static void tp_zero(float *v, int cols, int rows, const Tiles *T, size_t m)
+/* v zeroed over the tiles of T, in parallel, and nowhere else: what is
+ * beyond them is zero from the start and stays so (tp_vector) */
+static void tp_zero(float *v, int cols, int rows, const Tiles *T)
 {
-    if (!T) {
-        long long j, n = (long long) m;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static)
-#endif
-        for (j = 0; j < n; j++) v[j] = 0.0f;
-        return;
-    }
     {
         int i;
 #ifdef _OPENMP
@@ -2270,13 +2267,37 @@ static double tp_dot(const float *a, const float *b, const unsigned char *fx, in
 }
 
 /* s = P r: Laplace solved twice, from zero, a few cycles each */
-static void tp_precond(Mg *g, const float *r, float *y, float *s, size_t m, int mir, int wl)
+static void tp_precond(Mg *g, const float *r, float *y, float *s, int mir, int wl)
 {
     int i;
-    tp_zero(y, g->lc[0], g->lr[0], &g->T[0], m);
+    tp_zero(y, g->lc[0], g->lr[0], &g->T[0]);
     for (i = 0; i < TP_PRE; i++) mg_cycle(g, y, r, mir, wl);
-    tp_zero(s, g->lc[0], g->lr[0], &g->T[0], m);
+    tp_zero(s, g->lc[0], g->lr[0], &g->T[0]);
     for (i = 0; i < TP_PRE; i++) mg_cycle(g, s, y, mir, wl);
+}
+
+/*
+ * A vector of the plate, a float a cell and zero. Only the tiles beside a
+ * free cell are ever written (tp_halo), and that is a third of ellarca, half
+ * of roantra and a few hundred tiles of yuethon's hundred thousand, so the
+ * pages are left to be committed as they are first written: calloc's large
+ * blocks are fresh zero pages. Huge pages would undo it - 2 MB takes in
+ * whole rows of a zone - so they are refused where the system offers them
+ * unasked (util: always). Six of these were 24 bytes a cell committed
+ * whatever the plate solved; ellarca's peak with the plate fell from 7.3 GB
+ * to 5.5, against 5.4 without it.
+ */
+static float *tp_vector(size_t m)
+{
+    float *a = big_alloc(m * sizeof *a, 1);
+#ifdef MADV_NOHUGEPAGE
+    if (a) {
+        uintptr_t b = ((uintptr_t) a + 4095) & ~(uintptr_t) 4095;
+        uintptr_t e = ((uintptr_t) (a + m)) & ~(uintptr_t) 4095;
+        if (e > b) madvise((void *) b, e - b, MADV_NOHUGEPAGE);
+    }
+#endif
+    return a;
 }
 
 /*
@@ -2301,20 +2322,23 @@ static int thin_plate(float *v, unsigned char *fx, int cols, int rows, float ten
     /* zeroed, every one: the vectors are written only at free cells, and the
      * Laplacian reads them at the fixed cells beside those - garbage there,
      * NaN as often as not, was a surface of NaN */
-    float *r = big_alloc(m * sizeof *r, 1), *s = big_alloc(m * sizeof *s, 1);
-    float *p = big_alloc(m * sizeof *p, 1), *q = big_alloc(m * sizeof *q, 1);
-    float *w = big_alloc(m * sizeof *w, 1), *y = big_alloc(m * sizeof *y, 1);
+    float *r = NULL, *s = NULL, *p = NULL, *q = NULL, *w = NULL, *y = NULL;
+    unsigned char *hs;
     double *sums = NULL, rs, pq, d1, rsn, beta, rp;
     int it = -2, steps, i, held = 0;
     Tiles H = { 0, 0, NULL };
     const Tiles *T;
     Mg g;
     memset(&g, 0, sizeof g);
+    /* the holds' scratch its own, and gone before the vectors are made: it
+     * was y's, and writing it committed half of y and zeroing it again all */
+    if (!(hs = big_alloc(2 * m, 0))) goto out;
+    if (kink > 0) held |= hold_kinks(v, fx, hs, cols, rows, kink) > 0;
+    if (band > 0) held |= hold_far(fx, hs, hs + m, cols, rows, band) > 0;
+    big_free(hs);
+    r = tp_vector(m); s = tp_vector(m); p = tp_vector(m);
+    q = tp_vector(m); w = tp_vector(m); y = tp_vector(m);
     if (!r || !s || !p || !q || !w || !y) goto out;
-    /* y as bytes for the scratch both take, then zero again for the solve */
-    if (kink > 0) held |= hold_kinks(v, fx, (unsigned char *) y, cols, rows, kink) > 0;
-    if (band > 0) held |= hold_far(fx, (unsigned char *) y, (unsigned char *) y + m, cols, rows, band) > 0;
-    tp_zero(y, cols, rows, NULL, m);
     if (mg_build(&g, fx, cols, rows, y) != 0) goto out;
     T = &g.T[0];
     if (tp_halo(T, cols, rows, &H) != 0) goto out;
@@ -2344,7 +2368,7 @@ static int thin_plate(float *v, unsigned char *fx, int cols, int rows, float ten
     tp_lap(v, w, fx, cols, rows, &H, mir, wl);
     tp_apply(w, r, fx, cols, rows, T, tension, mir, wl);
     TP_EACH(r[j] = -r[j];);
-    tp_precond(&g, r, y, s, m, mir, wl);
+    tp_precond(&g, r, y, s, mir, wl);
     TP_EACH(p[j] = s[j];);
     rs = tp_dot(r, s, fx, cols, rows, T, sums);
     for (steps = 0; steps < cap && rs > 0; steps++) {
@@ -2378,7 +2402,7 @@ static int thin_plate(float *v, unsigned char *fx, int cols, int rows, float ten
         }
         if (most < TP_TOL) { steps++; break; }
         d1 = tp_dot(r, s, fx, cols, rows, T, sums);
-        tp_precond(&g, r, y, s, m, mir, wl);
+        tp_precond(&g, r, y, s, mir, wl);
         rsn = tp_dot(r, s, fx, cols, rows, T, sums);
         beta = (rsn - d1) / rs;
         if (beta < 0 || rsn <= 0) beta = 0;    /* no descent from the preconditioner: start again from it */
@@ -2766,6 +2790,47 @@ double isofill_whole_mb(int cols, int rows)
     /* values, mask, output and the summed area table */
     return ((double) cols * rows * 5.0
             + (double) (cols + 1) * (rows + 1) * 8.0) / (1024 * 1024);
+}
+
+void isofill_plate_tiles(const float *block, int has_nodata, double nodata,
+                         int cols, int y0, int h, unsigned char *tiles)
+{
+    int tc = (cols + ISOFILL_PLATE_TILE - 1) / ISOFILL_PLATE_TILE, y;
+    for (y = 0; y < h; y++) {
+        const float *r = block + (size_t) y * cols;
+        unsigned char *t = tiles + (size_t) ((y0 + y) / ISOFILL_PLATE_TILE) * tc;
+        int x;
+        for (x = 0; x < cols; x++) {
+            float f = r[x];
+            if (f != f || (has_nodata ? f == (float) nodata : f == (float) NO_ELEV)) continue;
+            t[x / ISOFILL_PLATE_TILE] = 1;
+        }
+    }
+}
+
+double isofill_plate_mb(int cols, int rows, const unsigned char *tiles)
+{
+    double cells = (double) cols * rows, written = cells;
+    if (tiles) {
+        int tc = (cols + ISOFILL_PLATE_TILE - 1) / ISOFILL_PLATE_TILE;
+        int tr = (rows + ISOFILL_PLATE_TILE - 1) / ISOFILL_PLATE_TILE, ty, tx;
+        long long n = 0;
+        /* within two tiles: the band is a few cells, so a freed cell is in
+         * a marked tile or the next, and the plate reads the tile past it */
+        for (ty = 0; ty < tr; ty++)
+            for (tx = 0; tx < tc; tx++) {
+                int dy, dx, hit = 0;
+                for (dy = -2; dy <= 2 && !hit; dy++)
+                    for (dx = -2; dx <= 2 && !hit; dx++) {
+                        int y = ty + dy, x = tx + dx;
+                        hit = y >= 0 && y < tr && x >= 0 && x < tc && tiles[(size_t) y * tc + x];
+                    }
+                n += hit;
+            }
+        written = (double) n * ISOFILL_PLATE_TILE * ISOFILL_PLATE_TILE;
+        if (written > cells) written = cells;
+    }
+    return (cells * (1 + 8.0 / 3) + written * 6 * sizeof(float)) / (1024 * 1024);
 }
 
 /*
@@ -3352,9 +3417,27 @@ int main(int argc, char **argv)
         if (hb) whole_mb += (double) cols * rows * (sizeof(float) + 1) / (1024 * 1024);
         /* and the wall, a byte a cell, held through both passes in core */
         if (lb) whole_mb += (double) cols * rows / (1024 * 1024);
-        /* the thin plate's six floats a cell, a pin byte, and its pyramid's
-         * corrections and right sides, a third of two floats */
-        if (thin_plate) whole_mb += (double) cols * rows * (6 * 4 + 1 + 8.0 / 3) / (1024 * 1024);
+        /* the thin plate: its six floats a cell only over the tiles it can
+         * write, found from the constraints and the held values a block of
+         * rows at a time (isofill_plate_mb) */
+        if (thin_plate) {
+            int tc = (cols + ISOFILL_PLATE_TILE - 1) / ISOFILL_PLATE_TILE;
+            int tr = (rows + ISOFILL_PLATE_TILE - 1) / ISOFILL_PLATE_TILE, y;
+            unsigned char *tiles = calloc((size_t) tc * tr, 1);
+            float *blk = malloc((size_t) cols * ISOFILL_PLATE_TILE * sizeof *blk);
+            if (!tiles || !blk) { fprintf(stderr, "isofill: out of memory\n"); return 1; }
+            for (y = 0; y < rows; y += ISOFILL_PLATE_TILE) {
+                int h = y + ISOFILL_PLATE_TILE <= rows ? ISOFILL_PLATE_TILE : rows - y;
+                IO_(GDALRasterIO(sb, GF_Read, 0, y, cols, h, blk, cols, h, GDT_Float32, 0, 0));
+                isofill_plate_tiles(blk, has_nd, nd, cols, y, h, tiles);
+                if (hb) {
+                    IO_(GDALRasterIO(hb, GF_Read, 0, y, cols, h, blk, cols, h, GDT_Float32, 0, 0));
+                    isofill_plate_tiles(blk, held_has_nd, held_nd, cols, y, h, tiles);
+                }
+            }
+            whole_mb += isofill_plate_mb(cols, rows, tiles);
+            free(tiles); free(blk);
+        }
 
         opts = CSLSetNameValue(opts, "TILED", "YES");
         /*
