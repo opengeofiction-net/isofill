@@ -302,6 +302,30 @@ int main(void)
         else printf(", the same on one thread");
 #endif
         printf("\n");
+        /* the plane drawn up to water: a contour cell beside it is moved by
+         * the ground's slope, not by the drop to the zero held over the water
+         * (which took the whole of the shift, 12.5 m, before 0.17.0 shipped) */
+        {
+            static unsigned char wet[C * R];
+            double worst = 0;
+            int n = 0;
+            for (y = 0; y < R; y++)
+                for (x = 0; x < C; x++) wet[(size_t) y * C + x] = x >= 100;
+            if (fill_with(c, wet, &ln, C, R, 0, 0, 1, 8, 40, 10, 40, z1) < 0) {
+                fail("the lines beside water would not fill", 0); return 1;
+            }
+            for (y = 10; y < R - 10; y++)
+                for (x = 96; x < 100; x++) {
+                    k = (size_t) y * C + x;
+                    if (c[k] == NO_ELEV) continue;
+                    double d = fabs(z1[k] - (100 + 2.5 * (x + 0.5) + 1.5 * (y + 0.5)));
+                    if (d > worst) worst = d;
+                    n++;
+                }
+            if (!n) fail("no contour cell beside the water", 0);
+            if (worst > 2) fail("a contour cell beside water moved by the drop to it", worst);
+            printf("thin plate: %d contour cells beside water within %.2f m of the plane\n", n, worst);
+        }
     }
 
     /* a box out of the whole: the first pass's window, the rim two deep from

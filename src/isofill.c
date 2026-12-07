@@ -783,6 +783,7 @@ static inline float edge_diag(int x, int y, int cols, int rows, int mir)
  * order, so a raster with no wall comes out the same to the bit.
  */
 #define WALL 2
+#define FIX_ZERO 4               /* fx: held at zero - outside the mask, water, the void */
 
 static inline float wsum(const float *z, const unsigned char *fx, int cols, int rows,
                          int x, int y, size_t k, int *walls)
@@ -1770,34 +1771,55 @@ static int line_offsets(const isofill_lines *L, const float *cons, int has_nd, d
  * the surface; the cells are held (fixed) in the plate, so this is what it
  * holds them at.
  */
-static void line_hold(float *v, const LineOff *lo, int cols, int rows, float most)
+static void line_hold(float *v, const unsigned char *fx, const LineOff *lo, int cols, int rows,
+                      float most)
 {
     static const float bw[5] = { 1.0f / 16, 4.0f / 16, 6.0f / 16, 4.0f / 16, 1.0f / 16 };
     long long h, cap = (long long) lo->cap;
     if (!lo->n) return;
-    /* the shifts first, into d2, from the surface as the second pass left it */
+    /* the shifts first, into d2, from the surface as the second pass left it:
+     * its slope over the ground alone. Held at zero, the void beyond a drawn
+     * edge is a cliff of the whole height down, and a contour along that edge
+     * took the whole of the shift - 12.5 m up off a pass's foot */
+#define LH_OUT(c) (fx[c] == FIX_ZERO || fx[c] == WALL)
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
     for (h = 0; h < cap; h++) {
         size_t k = lo->e[h].key;
-        int x, y, a, b;
-        float gx = 0, gy = 0, sh;
+        int x, y, a, b, part = 0;
+        float gx = 0, gy = 0, wx = 0, wy = 0, sh;
         if (k == SIZE_MAX) continue;
         x = (int) (k % (size_t) cols); y = (int) (k / (size_t) cols);
         for (a = -2; a <= 2; a++)
             for (b = -2; b <= 2; b++) {
                 int yy = y + a, xx = x + b, xl, xr, yu, yd;
+                size_t c;
                 float wgt = bw[a + 2] * bw[b + 2];
                 if (yy < 0) yy = 0;
                 if (yy >= rows) yy = rows - 1;
                 if (xx < 0) xx = 0;
                 if (xx >= cols) xx = cols - 1;
-                xl = xx > 0 ? xx - 1 : xx; xr = xx < cols - 1 ? xx + 1 : xx;
-                yu = yy > 0 ? yy - 1 : yy; yd = yy < rows - 1 ? yy + 1 : yy;
-                if (xr > xl) gx += wgt * (v[(size_t) yy * cols + xr] - v[(size_t) yy * cols + xl]) / (float) (xr - xl);
-                if (yd > yu) gy += wgt * (v[(size_t) yd * cols + xx] - v[(size_t) yu * cols + xx]) / (float) (yd - yu);
+                c = (size_t) yy * cols + xx;
+                if (LH_OUT(c)) { part = 1; continue; }
+                xl = xx > 0 && !LH_OUT(c - 1) ? xx - 1 : xx;
+                xr = xx < cols - 1 && !LH_OUT(c + 1) ? xx + 1 : xx;
+                yu = yy > 0 && !LH_OUT(c - cols) ? yy - 1 : yy;
+                yd = yy < rows - 1 && !LH_OUT(c + cols) ? yy + 1 : yy;
+                if (xr > xl) {
+                    gx += wgt * (v[(size_t) yy * cols + xr] - v[(size_t) yy * cols + xl]) / (float) (xr - xl);
+                    wx += wgt;
+                } else part = 1;
+                if (yd > yu) {
+                    gy += wgt * (v[(size_t) yd * cols + xx] - v[(size_t) yu * cols + xx]) / (float) (yd - yu);
+                    wy += wgt;
+                } else part = 1;
             }
+        /* the weights the ground had, where some of it was not */
+        if (part) {
+            gx = wx > 0 ? gx / wx : 0;
+            gy = wy > 0 ? gy / wy : 0;
+        }
         sh = gx * lo->e[h].ox + gy * lo->e[h].oy;
         if (most > 0) {
             if (sh > most) sh = most;
@@ -1805,6 +1827,7 @@ static void line_hold(float *v, const LineOff *lo, int cols, int rows, float mos
         }
         lo->e[h].d2 = sh;
     }
+#undef LH_OUT
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
@@ -1847,7 +1870,6 @@ static void line_hold(float *v, const LineOff *lo, int cols, int rows, float mos
  * the edge mirrored the same. So every operator here is the second pass's.
  */
 
-#define FIX_ZERO 4               /* fx: held at zero - outside the mask, water, the void */
 #define HOLD_K 5                 /* fx: EXPERIMENT, held while the plate runs */
 
 /* v zeroed over the tiles of T, or all of it (T NULL), in parallel */
@@ -2458,7 +2480,7 @@ static int diffuse(elev *v, unsigned char **waterp, unsigned char **maskp,
                 if (pin[j] & 4) fx[j] = 1;
                 else if (fx[j] == 1 && !(pin[j] & 1)) fx[j] = 0;
             }
-            if (rc == 0 && lo) line_hold(v, lo, cols, rows, (float) pp->plate_shift);
+            if (rc == 0 && lo) line_hold(v, fx, lo, cols, rows, (float) pp->plate_shift);
             /* the raster's edge mirrored, whatever the second pass did: the
              * void inside it is held already, and zero beyond the edge pulled
              * ground drawn up to it down - 920 m at roantra's eastern edge */
