@@ -1974,7 +1974,10 @@ static size_t hold_far(unsigned char *fx, unsigned char *a, unsigned char *b, in
 #pragma omp parallel for schedule(dynamic, 1)
 #endif
     for (cx = 0; cx < cols; cx += CH) {
-        int x1 = cx + CH < cols ? cx + CH : cols, w = x1 - cx, xx;
+        /* yy its own: the function's is shared across this loop's threads,
+         * and clang's arm64 code read another thread's row from it - a band
+         * that moved with the number of threads, 679 m on the golden square */
+        int x1 = cx + CH < cols ? cx + CH : cols, w = x1 - cx, xx, yy;
         int cnt[256];
         for (xx = 0; xx < w; xx++) {
             int r2;
