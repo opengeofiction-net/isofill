@@ -39,8 +39,17 @@ int main(void)
     if (p.radius != 20 || p.barrier != 1 || p.grad_min != 0.02 || p.pass2 != 1)
         return fail("isofill_params_default() is not the command line's defaults");
     p.threads = 1;
-    if (isofill_whole_mb(1000, 1000) < 12.0 || isofill_whole_mb(1000, 1000) > 13.0)
-        return fail("isofill_whole_mb(1000, 1000) is not about 12.4 MB");
+    /* a million cells: the caller's ten bytes a cell and the first pass's
+     * seven and its eight-byte summed area table, 23.9 MB; the held values
+     * four bytes more, and a plate larger than the first pass in its place */
+    if (fabs(isofill_whole_mb(1000, 1000) - (17e6 + 1001.0 * 1001 * 8) / (1024 * 1024)) > 1e-9)
+        return fail("isofill_whole_mb(1000, 1000) is not about 23.9 MB");
+    if (fabs(isofill_core_mb(1000, 1000, ISOFILL_MB_MASK | ISOFILL_MB_WATER | ISOFILL_MB_HELD, 0)
+             - isofill_whole_mb(1000, 1000) - 4e6 / (1024 * 1024)) > 1e-9)
+        return fail("isofill_core_mb does not count the held values at four bytes a cell");
+    if (fabs(isofill_core_mb(1000, 1000, ISOFILL_MB_MASK | ISOFILL_MB_WATER, 100)
+             - (10e6 + 2e6) / (1024 * 1024) - 100) > 1e-9)
+        return fail("isofill_core_mb does not take a plate larger than the first pass in its place");
 
     /* two contours: 100 m down column 4, 200 m down column 27; everything
      * else unset, and the whole raster inside the mask */
