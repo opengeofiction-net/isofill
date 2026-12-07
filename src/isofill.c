@@ -2828,11 +2828,23 @@ void isofill_params_default(isofill_params *p)
     p->plate_shift = 12.5;
 }
 
+double isofill_core_mb(int cols, int rows, unsigned layers, double plate_mb)
+{
+    double cells = (double) cols * rows, caller, pass1, plate = 0;
+    caller = cells * (4 + 4 + !!(layers & ISOFILL_MB_MASK) + !!(layers & ISOFILL_MB_WATER)
+                      + 4 * !!(layers & ISOFILL_MB_HELD) + !!(layers & ISOFILL_MB_WALL));
+    /* the working copy, the run lengths, the blocked cells and the widening's
+     * scratch, the wall's two, and the summed area table */
+    pass1 = cells * (4 + 1 + 1 + 1 + 2 * !!(layers & ISOFILL_MB_WALL))
+          + (double) (cols + 1) * (rows + 1) * 8.0;
+    if (plate_mb > 0)
+        plate = cells * 2 + plate_mb * 1024 * 1024;
+    return (caller + (pass1 > plate ? pass1 : plate)) / (1024 * 1024);
+}
+
 double isofill_whole_mb(int cols, int rows)
 {
-    /* values, mask, output and the summed area table */
-    return ((double) cols * rows * 5.0
-            + (double) (cols + 1) * (rows + 1) * 8.0) / (1024 * 1024);
+    return isofill_core_mb(cols, rows, ISOFILL_MB_MASK | ISOFILL_MB_WATER, 0);
 }
 
 void isofill_plate_tiles(const float *block, int has_nodata, double nodata,
@@ -3452,14 +3464,6 @@ int main(int argc, char **argv)
         }
         rays = rays_build(radius);
 
-        whole_mb = isofill_whole_mb(cols, rows);
-        /* in core the held values are read whole beside everything else, four
-         * bytes a cell, and their reach marked, one more; out of core they go
-         * past the second pass a block at a time, and the marks are a byte a
-         * cell kept where the second pass keeps its arrays */
-        if (hb) whole_mb += (double) cols * rows * (sizeof(float) + 1) / (1024 * 1024);
-        /* and the wall, a byte a cell, held through both passes in core */
-        if (lb) whole_mb += (double) cols * rows / (1024 * 1024);
         /* the thin plate: its six floats a cell only over the tiles it can
          * write, found from the constraints and the held values a block of
          * rows at a time (isofill_plate_mb) */
@@ -3479,9 +3483,16 @@ int main(int argc, char **argv)
                 }
             }
             plate_mb = isofill_plate_mb(cols, rows, tiles);
-            whole_mb += plate_mb;
             free(tiles); free(blk);
         }
+
+        /* the peak in core, honestly (isofill_core_mb), with GDAL's block
+         * cache, which reading the rasters fills, and the margin */
+        whole_mb = isofill_core_mb(cols, rows,
+                                   (mb ? ISOFILL_MB_MASK : 0) | (wb ? ISOFILL_MB_WATER : 0)
+                                   | (hb ? ISOFILL_MB_HELD : 0) | (lb ? ISOFILL_MB_WALL : 0), plate_mb)
+                 + (double) GDALGetCacheMax64() / (1024 * 1024);
+        whole_mb *= ISOFILL_MB_MARGIN;
 
         opts = CSLSetNameValue(opts, "TILED", "YES");
         /*
@@ -3504,7 +3515,7 @@ int main(int argc, char **argv)
         opts = CSLSetNameValue(opts, "PREDICTOR", "3");
         opts = CSLSetNameValue(opts, "BIGTIFF", "IF_SAFER");
 
-        fprintf(stderr, "  %dx%d, radius %d, %d rays, %.0f MB whole (limit %.0f)\n",
+        fprintf(stderr, "  %dx%d, radius %d, %d rays, %.0f MB whole with its margin (limit %.0f)\n",
                 cols, rows, radius, rays->noff, whole_mb, max_mem);
 
         if (whole_mb <= max_mem) {

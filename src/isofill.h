@@ -73,9 +73,32 @@ int isofill_resolve_threads(int threads);
  * main() starts from this. */
 void isofill_params_default(isofill_params *p);
 
-/* What the in-core fill holds for a raster of this size, in megabytes, as the
- * binary reckons it when deciding whether to band. A caller with less than
- * this to spare wants the binary, which bands; the library does not. */
+/*
+ * What the in-core fill holds at its peak, in megabytes, for a raster of this
+ * size with the layers given (ISOFILL_MB_*): the caller's arrays - the
+ * constraints and the surface, a float a cell each, the mask, water and wall
+ * a byte, the held values a float - and on top of them the larger of the
+ * first pass's own (a working copy, the summed area table, three bytes a
+ * cell, two more beside a wall) and the plate's, plate_mb (isofill_plate_mb,
+ * 0 without it) with its fixed flags and the lines' table, a byte a cell
+ * each. Against peaks measured on util at 1", less GDAL's block cache, which
+ * is the caller's to add, it was 8% under (roantra with the plate - the lines'
+ * table and the pages are reckoned short) to 22% over (ellarca).
+ *
+ * Not the whole of what a process takes, so a caller compares it, its cache
+ * added, times ISOFILL_MB_MARGIN against what it can spare: the binary does,
+ * with --max-mem, when deciding whether to band. The library does not band;
+ * a caller with less to spare wants the binary.
+ */
+#define ISOFILL_MB_MASK   1u
+#define ISOFILL_MB_WATER  2u
+#define ISOFILL_MB_HELD   4u
+#define ISOFILL_MB_WALL   8u
+#define ISOFILL_MB_MARGIN 1.2
+double isofill_core_mb(int cols, int rows, unsigned layers, double plate_mb);
+
+/* isofill_core_mb with a mask and water and no plate: what this returned
+ * before 0.17.0 was the first pass's arrays alone, about half the peak */
 double isofill_whole_mb(int cols, int rows);
 
 /*
