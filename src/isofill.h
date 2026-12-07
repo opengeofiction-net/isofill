@@ -38,7 +38,8 @@ typedef struct {
                         * that bends least through the constraints and the
                         * held cells, the first pass's answers solved again */
     double tension;    /* its tension: 0 the pure thin plate, larger towards
-                        * the second pass's membrane. Default 0.1 */
+                        * the second pass's membrane; below 0 taken as 0.
+                        * Default 0.1 */
     int plate_band;    /* the plate solves the cells within this many of a
                         * constraint or a held cell; further out the second
                         * pass's answer stands. 0: every cell. Default 8 -

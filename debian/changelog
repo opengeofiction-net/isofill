@@ -7,6 +7,10 @@ isofill (0.17.0) unstable; urgency=medium
   * The plate leaves alone ground the second pass solved beside the zero
     (a 479 m trench below a drawn 0 m line on ellarca) and the cells at a
     kink of more than --plate-kink metres (a cliff's top thrown up 680 m).
+  * A line over the sea, the void or a wall moves none of it: those cells
+    stay at zero. --thin-plate refuses a negative tension, and the binary
+    warns when --lines or --plate-* are given without it, or it with
+    --no-pass2. --lines refuses a rotated raster.
   * Cost on ellarca at 1": 69.4 s to 77.6 s, 5.4 GB to 7.5 GB. Nothing
     changes without --thin-plate, to the bit.
 

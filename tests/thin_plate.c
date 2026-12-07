@@ -13,10 +13,14 @@
  *     along one side, held at zero.
  *   - the constraints kept to the bit, and the same answer on one thread as on
  *     all of them, which the golden surface in danu relies on.
+ *   - a wall: either side of a cliff against the same solve in double, the
+ *     wall no neighbour of either side.
  *   - the band: beyond it the second pass's answer stands, to the bit.
  *   - the lines: an oblique plane burned as contours is a staircase; with its
  *     lines the plate comes much nearer the plane, and is the same on one
- *     thread as on all.
+ *     thread as on all. Lines matching no constraint change nothing; beside
+ *     water a contour cell moves by the ground's slope, and the sea under
+ *     the lines stays at zero.
  *   - a box (isofill_diffuse_plate): cut out of the first pass, its rim held
  *     two deep at the whole plate's answer, it solves back to that answer.
  */
@@ -214,6 +218,54 @@ int main(void)
         printf("\n");
     }
 
+    /* a wall: a cliff down the middle, short of the bottom edge, so the two
+     * sides join round its foot. The plate does not bend across it; against
+     * the same solve in double, the wall no neighbour of either side */
+    {
+        enum { C = 96, R = 80 };
+        static float c[C * R], z[C * R], z1[C * R];
+        static double ref[C * R];
+        static unsigned char fx[C * R], wall[C * R];
+        size_t k, n = (size_t) C * R;
+        unsigned s = 4321;
+        double worst = 0;
+        isofill_params p;
+        isofill_layers L;
+        for (k = 0; k < n; k++) {
+            int x = (int) (k % C), y = (int) (k / C);
+            wall[k] = x == C / 2 && y < R - 20;
+            s = s * 1103515245u + 12345u;
+            fx[k] = wall[k] ? 2 : ((s >> 16) % 23) == 0;
+            s = s * 1103515245u + 12345u;
+            /* a step of 600 m across the wall */
+            ref[k] = fx[k] == 1 ? (double) ((s >> 16) % 300) + (x > C / 2 ? 600 : 0) : 0.0;
+            c[k] = fx[k] == 1 ? (float) ref[k] : NO_ELEV;
+        }
+        exact(ref, fx, C, R);
+        isofill_params_default(&p);
+        p.radius = 200; p.thin_plate = 1; p.tension = T;
+        p.plate_band = 0; p.plate_kink = 0; p.plate_steps = 100000;
+        memset(&L, 0, sizeof L);
+        L.wall = wall;
+        if (isofill_run_layers(c, 0, 0, &L, C, R, &p, z, NULL) < 0) { fail("the wall would not fill", 0); return 1; }
+        for (k = 0; k < n; k++) {
+            double e;
+            if (wall[k]) continue;
+            e = fabs(z[k] - ref[k]);
+            if (!(e <= worst)) worst = e;
+            if (fx[k] == 1 && z[k] != c[k]) { fail("a constraint beside a wall moved", z[k] - c[k]); break; }
+        }
+        if (!(worst <= 0.02)) fail("ground either side of a wall is not the thin plate", worst);
+        printf("thin plate: either side of a wall within %.4f m of the exact answer", worst);
+#ifdef _OPENMP
+        p.threads = 1;
+        if (isofill_run_layers(c, 0, 0, &L, C, R, &p, z1, NULL) < 0) { fail("one thread would not fill", 0); return 1; }
+        if (memcmp(z, z1, sizeof z) != 0) fail("one thread and all of them disagree, with a wall", 0);
+        else printf(", the same on one thread");
+#endif
+        printf("\n");
+    }
+
     /* the band: cells further than it from a constraint keep the second
      * pass's answer. A short radius, so the second pass answers some */
     {
@@ -283,6 +335,18 @@ int main(void)
             || fill_with(c, NULL, &ln, C, R, 0, 0, 1, 8, 40, 10, 40, z) < 0) {
             fail("the lines would not fill", 0); return 1;
         }
+        /* lines whose levels match no constraint - unrounded, or not burned
+         * at all - move nothing: a cell is matched by its level exactly */
+        {
+            static float off[NL];
+            isofill_lines lo2 = ln;
+            for (i = 0; i < nl; i++) off[i] = lev[i] + 0.25f;
+            lo2.level = off;
+            if (fill_with(c, NULL, &lo2, C, R, 0, 0, 1, 8, 40, 10, 40, z1) < 0) {
+                fail("the unmatched lines would not fill", 0); return 1;
+            }
+            if (memcmp(z0, z1, sizeof z0) != 0) fail("lines that match no constraint moved the plate", 0);
+        }
         /* away from the edges, where the mirror bends the plane */
         for (y = 10; y < R - 10; y++)
             for (x = 10; x < C - 10; x++) {
@@ -325,6 +389,13 @@ int main(void)
             if (!n) fail("no contour cell beside the water", 0);
             if (worst > 2) fail("a contour cell beside water moved by the drop to it", worst);
             printf("thin plate: %d contour cells beside water within %.2f m of the plane\n", n, worst);
+            /* and the contours burned on across the water move none of it:
+             * the sea is zero, to the bit */
+            n = 0;
+            for (k = 0; k < (size_t) C * R; k++)
+                if (wet[k] && z1[k] != 0.0f) n++;
+            if (n) fail("cells of the sea under the lines are not zero", n);
+            else printf("thin plate: the sea under the lines is zero\n");
         }
     }
 
