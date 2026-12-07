@@ -538,7 +538,7 @@ static struct {
     double left;            /* bytes of the budget not yet taken in memory */
     double filed;           /* bytes ever put in files, for the log */
     const char *dir;
-    struct { void *p; size_t n; int file; } *a;
+    struct { void *p; size_t n; double charge; int file; } *a;
     int na, cap;
 } big;
 
@@ -599,11 +599,17 @@ static void unmap_file(void *p, size_t n)
 #endif
 #endif
 
-static void *big_alloc(size_t n, int zero)
+/*
+ * n bytes, taken from the budget as charge bytes: n, but less for an array
+ * whose pages are written only in part and committed only where written
+ * (tp_vector). Where the charge will not fit it goes in a file, and a file
+ * read where it was never written is a hole, so that costs no more either.
+ */
+static void *big_alloc_c(size_t n, int zero, double charge)
 {
     void *p = NULL;
     int file = 0;
-    if (big.on && (double) n > big.left) {
+    if (big.on && charge > big.left) {
 #ifndef ISOFILL_NO_MAIN
         p = map_file(big.dir ? big.dir : ".", n);
         if (!p) return NULL;
@@ -613,7 +619,7 @@ static void *big_alloc(size_t n, int zero)
     } else {
         p = zero ? calloc(n ? n : 1, 1) : malloc(n ? n : 1);
         if (!p) return NULL;
-        if (big.on) big.left -= (double) n;
+        if (big.on) big.left -= charge;
     }
     if (big.on) {
         if (big.na == big.cap) {
@@ -628,10 +634,16 @@ static void *big_alloc(size_t n, int zero)
             }
             big.a = a; big.cap = cap;
         }
-        big.a[big.na].p = p; big.a[big.na].n = n; big.a[big.na].file = file;
+        big.a[big.na].p = p; big.a[big.na].n = n; big.a[big.na].charge = charge;
+        big.a[big.na].file = file;
         big.na++;
     }
     return p;
+}
+
+static void *big_alloc(size_t n, int zero)
+{
+    return big_alloc_c(n, zero, (double) n);
 }
 
 static void big_free(void *p)
@@ -644,7 +656,7 @@ static void big_free(void *p)
             if (big.a[i].file) unmap_file(p, big.a[i].n);
             else
 #endif
-            { free(p); big.left += (double) big.a[i].n; }
+            { free(p); big.left += big.a[i].charge; }
             big.a[i] = big.a[--big.na];
             return;
         }
@@ -2172,6 +2184,26 @@ static int tp_halo(const Tiles *T, int cols, int rows, Tiles *H)
     return 0;
 }
 
+/* The bytes a vector commits writing the tiles of H: a row of a tile is in
+ * a page with the fifteen tiles beside it, so each run of 16 tile columns a
+ * tile row touches is 64 rows of a page each, and a page more for the rows
+ * that straddle one. A float a cell is the most it can be. */
+static double tp_pages(const Tiles *H, int cols, int rows)
+{
+    const int per = 4096 / (CYCLE_TILE * (int) sizeof(float));
+    double bytes = 0, most = (double) cols * rows * sizeof(float);
+    int i, last = -1;
+    for (i = 0; i < H->n; i++) {
+        int ty = H->t[i] / H->tc, g = (H->t[i] % H->tc) / per;
+        int key = ty * ((H->tc + per - 1) / per) + g;
+        if (key == last) continue;        /* tiles come in order: a run's first */
+        last = key;
+        bytes += (double) CYCLE_TILE * 2 * 4096;
+    }
+    (void) rows;
+    return bytes < most ? bytes : most;
+}
+
 /* w = L z at every cell of the tiles but a wall: the four neighbours less
  * the weight times the cell, the second pass's operator with the sign of the
  * Laplacian */
@@ -2287,9 +2319,9 @@ static void tp_precond(Mg *g, const float *r, float *y, float *s, int mir, int w
  * whatever the plate solved; ellarca's peak with the plate fell from 7.3 GB
  * to 5.5, against 5.4 without it.
  */
-static float *tp_vector(size_t m)
+static float *tp_vector(size_t m, double charge)
 {
-    float *a = big_alloc(m * sizeof *a, 1);
+    float *a = big_alloc_c(m * sizeof *a, 1, charge);
 #ifdef MADV_NOHUGEPAGE
     if (a) {
         uintptr_t b = ((uintptr_t) a + 4095) & ~(uintptr_t) 4095;
@@ -2336,12 +2368,23 @@ static int thin_plate(float *v, unsigned char *fx, int cols, int rows, float ten
     if (kink > 0) held |= hold_kinks(v, fx, hs, cols, rows, kink) > 0;
     if (band > 0) held |= hold_far(fx, hs, hs + m, cols, rows, band) > 0;
     big_free(hs);
-    r = tp_vector(m); s = tp_vector(m); p = tp_vector(m);
-    q = tp_vector(m); w = tp_vector(m); y = tp_vector(m);
+    /* the tiles it will write, known before the vectors are made, so that
+     * out of core they are charged for those pages and no more */
+    {
+        Tiles F = { 0, 0, NULL };
+        if (tiles_of(fx, cols, rows, &F) != 0 || tp_halo(&F, cols, rows, &H) != 0) {
+            free(F.t); goto out;
+        }
+        free(F.t);
+    }
+    {
+        double charge = tp_pages(&H, cols, rows);
+        r = tp_vector(m, charge); s = tp_vector(m, charge); p = tp_vector(m, charge);
+        q = tp_vector(m, charge); w = tp_vector(m, charge); y = tp_vector(m, charge);
+    }
     if (!r || !s || !p || !q || !w || !y) goto out;
     if (mg_build(&g, fx, cols, rows, y) != 0) goto out;
     T = &g.T[0];
-    if (tp_halo(T, cols, rows, &H) != 0) goto out;
     if (!(sums = malloc(((size_t) H.n + 1) * sizeof *sums))) goto out;
 
 /* each free cell of the tiles, in parallel */
@@ -3276,7 +3319,7 @@ int main(int argc, char **argv)
     const char *water_path = NULL, *held_path = NULL, *wall_path = NULL;
     isofill_params d;
     int radius, do_pass2, threads, edge_void, thin_plate, i, plate_band, plate_steps;
-    double grad_min, max_mem = 4096, tension, plate_kink;
+    double grad_min, max_mem = 4096, tension, plate_kink, plate_mb = 0;
     const char *lines_path = NULL;
     int barrier, plate_opts = 0;
 
@@ -3435,7 +3478,8 @@ int main(int argc, char **argv)
                     isofill_plate_tiles(blk, held_has_nd, held_nd, cols, y, h, tiles);
                 }
             }
-            whole_mb += isofill_plate_mb(cols, rows, tiles);
+            plate_mb = isofill_plate_mb(cols, rows, tiles);
+            whole_mb += plate_mb;
             free(tiles); free(blk);
         }
 
@@ -3463,10 +3507,6 @@ int main(int argc, char **argv)
         fprintf(stderr, "  %dx%d, radius %d, %d rays, %.0f MB whole (limit %.0f)\n",
                 cols, rows, radius, rays->noff, whole_mb, max_mem);
 
-        if (thin_plate && whole_mb > max_mem) {
-            fprintf(stderr, "isofill: --thin-plate is in core only, and this raster is above --max-mem\n");
-            return 1;
-        }
         if (whole_mb <= max_mem) {
             /*
              * Small enough to hold: read it all, call the library's fill -
@@ -3625,14 +3665,66 @@ int main(int argc, char **argv)
                      * and the same solve runs over them (see big_alloc), so the
                      * answer is the same to the bit either way.
                      */
-                    int held = diffuse_mb(cols, rows, 2 + (lb != NULL)) <= max_mem;
+                    int held = diffuse_mb(cols, rows, 2 + (lb != NULL)) + plate_mb <= max_mem;
                     elev *whole;
-                    unsigned char *wm = NULL, *mm = NULL, *lm = NULL;
+                    unsigned char *wm = NULL, *mm = NULL, *lm = NULL, *pin = NULL;
                     char *dir = CPLStrdup(CPLGetPath(out_path));
+                    isofill_params pp = d;
+                    LineOff lo;
+                    memset(&lo, 0, sizeof lo);
                     if (!held) {
                         big.on = 1;
                         big.left = max_mem * 1024.0 * 1024.0;
                         big.dir = dir[0] ? dir : ".";
+                    }
+                    if (thin_plate) {
+                        /*
+                         * What the plate holds, the constraints and the held
+                         * cells, and the lines' offsets, as the library makes
+                         * them in core (isofill_run_layers). The constraints
+                         * whole for those, and gone before the solve's arrays
+                         * are made; in a file too, where they will not fit.
+                         */
+                        size_t n = (size_t) cols * rows, j;
+                        float *cons = big_alloc(n * sizeof *cons, 0);
+                        pin = big_alloc(n, 0);
+                        if (!cons || !pin) { fprintf(stderr, "isofill: out of memory\n"); return 1; }
+                        IO_(GDALRasterIO(sb, GF_Read, 0, 0, cols, rows, cons, cols, rows,
+                                         GDT_Float32, 0, 0));
+                        for (j = 0; j < n; j++)
+                            pin[j] = (unsigned char) (has_nd ? cons[j] != (float) nd
+                                                             : cons[j] != (float) NO_ELEV);
+                        if (hb) {
+                            int blk = 256, y;
+                            float *hrow = malloc((size_t) cols * blk * sizeof *hrow);
+                            if (!hrow) { fprintf(stderr, "isofill: out of memory\n"); return 1; }
+                            for (y = 0; y < rows; y += blk) {
+                                int hh = y + blk <= rows ? blk : rows - y;
+                                size_t m = (size_t) cols * hh, i;
+                                IO_(GDALRasterIO(hb, GF_Read, 0, y, cols, hh, hrow, cols, hh,
+                                                 GDT_Float32, 0, 0));
+                                held_unset(hrow, m, held_has_nd, held_nd);
+                                for (i = 0; i < m; i++)
+                                    if (is_held(hrow[i])) pin[(size_t) y * cols + i] = 1;
+                            }
+                            free(hrow);
+                        }
+                        if (lines_path) {
+                            LinesBuf lnb;
+                            isofill_lines ll;
+                            memset(&lnb, 0, sizeof lnb);
+                            if (read_lines(lines_path, gt, &lnb)) return 1;
+                            ll.count = lnb.count; ll.points = lnb.points; ll.xy = lnb.xy; ll.level = lnb.level;
+                            fprintf(stderr, "  %d contour lines, %zu points\n", lnb.count, lnb.nxy / 2);
+                            if (line_offsets(&ll, cons, has_nd, nd, cols, rows, &lo) != 0) {
+                                fprintf(stderr, "isofill: out of memory\n"); return 1;
+                            }
+                            free(lnb.points); free(lnb.xy); free(lnb.level);
+                        }
+                        big_free(cons);
+                        pp.thin_plate = 1; pp.tension = tension;
+                        pp.plate_band = plate_band; pp.plate_kink = plate_kink; pp.plate_steps = plate_steps;
+                        pp.threads = threads;
                     }
                     whole = big_alloc((size_t) cols * rows * sizeof *whole, 0);
                     if (!whole) { fprintf(stderr, "isofill: out of memory\n"); return 1; }
@@ -3689,10 +3781,13 @@ int main(int argc, char **argv)
                         IO_(GDALRasterIO(lb, GF_Read, 0, 0, cols, rows, lm, cols, rows,
                                          GDT_Byte, 0, 0));
                     }
-                    if (diffuse(whole, &wm, &mm, lb ? &lm : NULL, cols, rows, edge_void, NULL, NULL, NULL) != 0) {
+                    if (diffuse(whole, &wm, &mm, lb ? &lm : NULL, cols, rows, edge_void,
+                                pin, lo.n ? &lo : NULL, thin_plate ? &pp : NULL) != 0) {
                         fprintf(stderr, "isofill: out of memory for pass 2\n");
                         exit(1);
                     }
+                    big_free(pin);
+                    lineoff_free(&lo);
                     /* no mask pass afterwards: diffuse fixes the cells outside
                      * it at zero and the solve never moves a fixed cell, so the
                      * zeroing the linear path needed is already done */
@@ -3710,6 +3805,7 @@ int main(int argc, char **argv)
                     big.na = big.cap = 0;
                     CPLFree(dir);
                     fprintf(stderr, "  pass 2 complete\n");
+                    if (thin_plate) fprintf(stderr, "  thin plate complete, tension %g\n", tension);
                 }
             } else {
                 elev *row = malloc((size_t) cols * sizeof *row);

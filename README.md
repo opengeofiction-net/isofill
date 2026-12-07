@@ -112,7 +112,7 @@ one it was built against, and `isofill --version` prints the same string.
 | `--water FILE` | a raster the size of the constraints: where it is not zero the cell is water, held at zero by `--pass2 diffuse` |
 | `--wall FILE` | a raster the size of the constraints: where it is not zero the cell is a wall - a cliff. The first pass does not see past it and the second does not diffuse across it; see *Walls* below |
 | `--held FILE` | a Float32 raster the size of the constraints: where it has a value - not its nodata, not NaN - the cell is held at that value by the second pass. The first pass does not see it; see *Held cells* below |
-| `--thin-plate T` | after the second pass, the surface that bends least through the constraints and held cells, with tension `T`: the first pass's answers solved again. In core only; see *The thin plate* below |
+| `--thin-plate T` | after the second pass, the surface that bends least through the constraints and held cells, with tension `T`: the first pass's answers solved again. Above `--max-mem` too; see *The thin plate* below |
 | `--lines FILE` | with `--thin-plate`: the contour lines the constraints were burned from (layer `contour`, field `ele`), so each contour cell is held at its line's level carried to the cell's centre. See *The thin plate* |
 | `--plate-band N` | the plate solves the cells within `N` of a constraint; beyond, the second pass's answer stands. 0 every cell. Default 8 |
 | `--plate-kink M` | hold the second pass's answer within a cell of where it kinks by more than `M` metres - a cliff's top. 0 none. Default 40 |
@@ -330,8 +330,20 @@ six steps - the fill 2.0 s, with the plate and lines 2.5 s. At 1",
 gradients in double precision (band, kink and step limit off), the band, the
 lines, and the same answer on one thread as on all.
 
-It is in core only: above `--max-mem` the binary refuses it, rather than
-paging six more floats a cell.
+Its memory is six floats a cell, but only where it writes: the tiles beside
+a free cell, a third of ellarca at 1", half of roantra, 305 tiles of
+yuethon's 114,244. The vectors are zero pages until written and are kept off
+huge pages, so the rest is never committed. On util at 1" the peak with the
+plate against without it: ellarca 5.5 GB against 5.4, roantra 13.4 against
+11.0, yuethon 12.8 against 12.8, where the first pass is the peak (it was
+7.3, 15.6 and 12.8 with every cell's vectors committed). `isofill_plate_mb`
+is what the binary reckons for it, scanning the constraints and the held
+values first for the tiles within two of one holding a value.
+
+Above `--max-mem` it runs on the second pass's out-of-core surface, its
+vectors and pyramid in files beside the output where they will not fit,
+charged against the budget for the pages they write; the same answer to the
+bit (`tests/pass2_ooc`).
 
 ### The edge
 

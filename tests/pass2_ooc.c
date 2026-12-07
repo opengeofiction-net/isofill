@@ -261,6 +261,51 @@ int main(void)
         return 1;
     }
     printf("pass 2 out of core: the same as solved whole, all %d cells to the bit\n", COLS * ROWS);
+    /* and the thin plate after it, which out of core keeps its vectors in
+     * files too: the same again, and not the second pass's surface */
+    {
+        static const char *plate = "--thin-plate 0.1 --plate-band 3 --plate-kink 40 --plate-steps 10";
+        float *pw, *po;
+        int moved = 0, filed_ok = 0;
+        char line[512];
+        snprintf(cmd, sizeof cmd, ISOFILL " --radius 20 --threads 2 --mask \"%s/mask.tif\" --water \"%s/water.tif\" "
+                 "--held \"%s/held.tif\" --wall \"%s/wall.tif\" %s --max-mem 4096 \"%s/cons.tif\" \"%s/pwhole.tif\" "
+                 "2>\"%s/pwhole.log\"", dir, dir, dir, dir, plate, dir, dir, dir);
+        if (system(cmd) != 0) return fail("the whole run with the plate failed");
+        snprintf(cmd, sizeof cmd, ISOFILL " --radius 20 --threads 2 --mask \"%s/mask.tif\" --water \"%s/water.tif\" "
+                 "--held \"%s/held.tif\" --wall \"%s/wall.tif\" %s --max-mem 1 \"%s/cons.tif\" \"%s/pooc.tif\" "
+                 "2>\"%s/pooc.log\"", dir, dir, dir, dir, plate, dir, dir, dir);
+        if (system(cmd) != 0) return fail("the out-of-core run with the plate failed");
+        snprintf(path, sizeof path, "%s/pooc.log", dir);
+        f = fopen(path, "r");
+        if (!f) return fail("cannot read the out-of-core plate's log");
+        while (fgets(line, sizeof line, f))
+            if (strstr(line, "thin plate complete")) filed_ok |= 1;
+            else if (strstr(line, "of its arrays were in files")) filed_ok |= 2;
+        fclose(f);
+        if (filed_ok != 3) return fail("the out-of-core run did not run the plate with its arrays in files");
+        if (leftovers(dir)) return fail("the plate left its files behind");
+        snprintf(path, sizeof path, "%s/pwhole.tif", dir);
+        pw = read_tif(path);
+        snprintf(path, sizeof path, "%s/pooc.tif", dir);
+        po = read_tif(path);
+        if (!pw || !po) return fail("cannot read the plate's outputs");
+        n_diff = 0;
+        for (i = 0; i < COLS * ROWS; i++) {
+            if (memcmp(&pw[i], &po[i], sizeof *pw)) n_diff++;
+            if (pw[i] != whole[i]) moved++;
+        }
+        if (moved < 1000) return fail("the plate moved too little of the surface to test");
+        if (n_diff) {
+            fprintf(stderr, "pass2_ooc: %d of %d cells differ between the plate whole and out of core\n",
+                    n_diff, COLS * ROWS);
+            return 1;
+        }
+        printf("thin plate out of core: the same as whole, all %d cells to the bit, %d moved by it\n",
+               COLS * ROWS, moved);
+        free(pw);
+        free(po);
+    }
     free(whole);
     free(ooc);
     if (clear_dir(dir)) return fail("cannot clear the working directory");
