@@ -377,6 +377,14 @@ N32E067_Ellarca, where the first pass answers a third of the ground: the same
 difference 0 m, 95th percentile 3 m - and the longest run of axis-aligned steps
 falls from 487 cells to 76.
 
+**Whether a raster is held in core** is `isofill_core_mb`: the caller's
+arrays, and the larger of the first pass's own and the plate's, with GDAL's
+block cache added and a fifth more, against `--max-mem`. It was the first
+pass's arrays alone, 13 bytes a cell, about half the peak, so a raster the
+binary held in core under 18,500 could take 28 GB. Against peaks measured on
+util at 1" it is now 8% under to 22% over before the fifth, and 10% to 46%
+over with it.
+
 **Above `--max-mem`, both passes give the answer they give in memory.** The
 first pass reads each band with a `--radius` margin, so every interior cell still
 sees its whole search circle and a banded run is exact - forcing it to band on
